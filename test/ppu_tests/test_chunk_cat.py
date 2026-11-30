@@ -142,10 +142,15 @@ class TestChunkCat(TestCase):
             chunks = 0
         else:
             tensors.append(tensors[0].float())
-        with self.assertRaises(RuntimeError):
-            torch.ops.aten._chunk_cat.out(
-                tensors, 0, chunks, out=torch.empty(0, device=device)
-            )
+        expected_messages = {
+            "empty_list": "_chunk_cat expects a non-empty input tensor list",
+            "empty_tensor": "_chunk_cat expects non-empty tensor",
+            "chunks": "_chunk_cat expects positive num_chunks",
+            "mixed_dtype": "_chunk_cat expects all input tensors with the same dtype",
+        }
+        out = torch.empty(0, device=device)
+        with self.assertRaisesRegex(RuntimeError, expected_messages[invalid]):
+            torch.ops.aten._chunk_cat.out(tensors, 0, chunks, out=out)
 
     @onlyCUDA
     @parametrize("disabled", [False, True])
