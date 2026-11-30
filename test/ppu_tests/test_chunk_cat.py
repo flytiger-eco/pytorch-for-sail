@@ -2,13 +2,20 @@ import math
 import os
 import subprocess
 import sys
+from types import SimpleNamespace
+from unittest import SkipTest, mock
 
 import torch
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyCUDA,
 )
-from torch.testing._internal.common_utils import TestCase, parametrize, run_tests
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+    TestCase,
+)
 
 
 DISABLE_OPT = "PYTORCH_DISABLE_PPU_CHUNK_CAT_OPT"
@@ -298,6 +305,11 @@ class TestChunkCat(TestCase):
         prop = torch.cuda.get_device_properties(device)
         if (prop.major, prop.minor) != (8, 9):
             self.skipTest("需要 PPU 890")
+        if (
+            torch.profiler.ProfilerActivity.CUDA
+            not in torch.profiler.supported_activities()
+        ):
+            self.skipTest("需要 CUDA kernel tracing")
         script = r'''
 import torch
 fast = "ppu_chunk_cat_float_vector_kernel"
@@ -342,6 +354,34 @@ print("ROUTING_PASS")
         self.assertIn("ROUTING_PASS", result.stdout)
 
 
+ROUTING_TEST = TestChunkCat.test_routing.__wrapped__
+
+
+class TestChunkCatProfilerSupport(TestCase):
+    @parametrize("disabled", [False, True])
+    @parametrize("tracing", ["empty", "cpu_only"])
+    def test_requires_cuda_tracing(self, disabled, tracing):
+        activities = set()
+        if tracing == "cpu_only":
+            activities.add(torch.profiler.ProfilerActivity.CPU)
+        with (
+            mock.patch.object(torch.version, "ppu", "test", create=True),
+            mock.patch.object(
+                torch.cuda,
+                "get_device_properties",
+                return_value=SimpleNamespace(major=8, minor=9),
+            ),
+            mock.patch.object(
+                torch.profiler, "supported_activities", return_value=activities
+            ),
+            mock.patch.object(subprocess, "run") as run,
+        ):
+            with self.assertRaisesRegex(SkipTest, "需要 CUDA kernel tracing"):
+                ROUTING_TEST(self, "cuda:0", disabled)
+            run.assert_not_called()
+
+
+instantiate_parametrized_tests(TestChunkCatProfilerSupport)
 instantiate_device_type_tests(TestChunkCat, globals())
 
 if __name__ == "__main__":
