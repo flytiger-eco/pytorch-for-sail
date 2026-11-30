@@ -29,7 +29,8 @@ constexpr int kElementsPerThread = 8;
 constexpr int64_t kElementsPerBlock = kThreads * kElementsPerThread;
 constexpr int kMetadataFields = 5;
 
-__global__ void ppu_chunk_cat_bf16_float_vector_kernel(
+template <typename InputT>
+__global__ void ppu_chunk_cat_float_vector_kernel(
     const int64_t* metadata,
     const int64_t* block_to_tensor,
     float* output,
@@ -49,27 +50,32 @@ __global__ void ppu_chunk_cat_bf16_float_vector_kernel(
   const int64_t input_start = chunk_idx * chunk_size;
   const int64_t valid_size =
       std::min(chunk_size, std::max(int64_t{0}, input_size - input_start));
-  const auto* input = reinterpret_cast<const BFloat16*>(info[0]);
   float* dst = output + chunk_idx * output_chunk_size + info[3] + offset;
   float values[kElementsPerThread] = {};
-  using InputVector = memory::aligned_vector<BFloat16, kElementsPerThread>;
   using OutputVector = memory::aligned_vector<float, 4>;
 
+  const auto* input = reinterpret_cast<const InputT*>(info[0]);
+  constexpr int kInputVectorSize = 16 / sizeof(InputT);
+  using InputVector = memory::aligned_vector<InputT, kInputVectorSize>;
   if (offset + kElementsPerThread <= valid_size &&
       reinterpret_cast<std::uintptr_t>(input + input_start + offset) %
               alignof(InputVector) ==
           0) {
-    const auto value = *reinterpret_cast<const InputVector*>(
-        input + input_start + offset);
 #pragma unroll
-    for (int i = 0; i < kElementsPerThread; ++i) {
-      values[i] = static_cast_with_inter_type<float, BFloat16>::apply(value.val[i]);
+    for (int j = 0; j < kElementsPerThread / kInputVectorSize; ++j) {
+      const auto value = *reinterpret_cast<const InputVector*>(
+          input + input_start + offset + j * kInputVectorSize);
+#pragma unroll
+      for (int i = 0; i < kInputVectorSize; ++i) {
+        values[j * kInputVectorSize + i] =
+            static_cast_with_inter_type<float, InputT>::apply(value.val[i]);
+      }
     }
   } else {
 #pragma unroll
     for (int i = 0; i < kElementsPerThread; ++i) {
       if (offset + i < valid_size) {
-        values[i] = static_cast_with_inter_type<float, BFloat16>::apply(
+        values[i] = static_cast_with_inter_type<float, InputT>::apply(
             input[input_start + offset + i]);
       }
     }
@@ -108,13 +114,18 @@ bool try_launch_chunk_cat_opt(
       !out.is_cuda() || !out.is_contiguous() || out.is_neg() || out.is_conj()) {
     return false;
   }
+  const auto input_dtype = tensors[0].scalar_type();
+  if (input_dtype != at::kBFloat16 && input_dtype != at::kHalf &&
+      input_dtype != at::kFloat) {
+    return false;
+  }
   const auto* prop = at::cuda::getCurrentDeviceProperties();
   if (prop->major != 8 || prop->minor != 9 ||
       num_chunks > prop->maxGridSize[1]) {
     return false;
   }
   for (const auto& tensor : tensors) {
-    if (tensor.scalar_type() != at::kBFloat16 ||
+    if (tensor.scalar_type() != input_dtype ||
         tensor.layout() != at::kStrided || tensor.device() != out.device() ||
         tensor.dim() == 0 || tensor.numel() == 0 || !tensor.is_contiguous() ||
         tensor.is_neg() || tensor.is_conj() ||
@@ -144,7 +155,7 @@ bool try_launch_chunk_cat_opt(
     }
     metadata.insert(
         metadata.end(),
-        {reinterpret_cast<int64_t>(tensor.const_data_ptr<BFloat16>()),
+        {reinterpret_cast<int64_t>(tensor.const_data_ptr()),
          tensor.numel(),
          chunk_size,
          output_chunk_size,
@@ -170,15 +181,19 @@ bool try_launch_chunk_cat_opt(
   auto packed = packed_cpu.to(out.device(), /*non_blocking=*/true);
   at::native::resize_output(out, {num_chunks, output_chunk_size});
   const auto* device_metadata = packed.const_data_ptr<int64_t>();
-  ppu_chunk_cat_bf16_float_vector_kernel<<<
-      dim3(num_blocks, num_chunks),
-      kThreads,
-      0,
-      at::cuda::getCurrentCUDAStream(out.get_device())>>>(
-      device_metadata,
-      device_metadata + metadata_size,
-      out.mutable_data_ptr<float>(),
-      output_chunk_size);
+  const dim3 grid(num_blocks, num_chunks);
+  const auto stream = at::cuda::getCurrentCUDAStream(out.get_device());
+  auto* output = out.mutable_data_ptr<float>();
+  if (input_dtype == at::kBFloat16) {
+    ppu_chunk_cat_float_vector_kernel<BFloat16><<<grid, kThreads, 0, stream>>>(
+        device_metadata, device_metadata + metadata_size, output, output_chunk_size);
+  } else if (input_dtype == at::kHalf) {
+    ppu_chunk_cat_float_vector_kernel<Half><<<grid, kThreads, 0, stream>>>(
+        device_metadata, device_metadata + metadata_size, output, output_chunk_size);
+  } else {
+    ppu_chunk_cat_float_vector_kernel<float><<<grid, kThreads, 0, stream>>>(
+        device_metadata, device_metadata + metadata_size, output, output_chunk_size);
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return true;
 }
