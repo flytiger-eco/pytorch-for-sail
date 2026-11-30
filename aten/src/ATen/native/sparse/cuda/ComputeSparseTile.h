@@ -60,7 +60,11 @@ template <typename Op = IdentityOp>
 struct LargestValuesGreedy {
   template <typename T>
   static CUTLASS_DEVICE T outOfBoundsFillValue() {
+#if defined(USE_PPU)
+    return T(-cutlass::platform::numeric_limits<float>::infinity());
+#else
     return -cutlass::platform::numeric_limits<T>::infinity();
+#endif
   }
 
   template <typename Tile4x4Accessor>
@@ -120,7 +124,11 @@ template <typename Op = IdentityOp>
 struct Causal1122 {
   template <typename T>
   static CUTLASS_DEVICE T outOfBoundsFillValue() {
+#if defined(USE_PPU)
+    return T(-cutlass::platform::numeric_limits<float>::infinity());
+#else
     return -cutlass::platform::numeric_limits<T>::infinity();
+#endif
   }
 
   template <typename Tile4x4Accessor>
