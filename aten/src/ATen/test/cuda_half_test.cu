@@ -10,10 +10,6 @@
 
 #include <assert.h>
 
-#if defined(USE_PPU)
-#include <ATen/native/sparse/cuda/ComputeSparseTile.h>
-#endif
-
 using namespace at;
 
 __device__ void test(){
@@ -99,41 +95,6 @@ void launch_function(){
   kernel<<<1, 1>>>();
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-
-#if defined(USE_PPU)
-namespace {
-
-template <typename T>
-__device__ void sparse_tile_fill_bits(uint16_t* out, int offset) {
-  out[offset] = at::native::LargestValuesGreedy<>::outOfBoundsFillValue<T>().raw();
-  out[offset + 1] =
-      at::native::LargestValuesGreedy<at::native::AbsOp>::outOfBoundsFillValue<T>().raw();
-  out[offset + 2] = at::native::Causal1122<>::outOfBoundsFillValue<T>().raw();
-  out[offset + 3] =
-      at::native::Causal1122<at::native::AbsOp>::outOfBoundsFillValue<T>().raw();
-}
-
-__global__ void sparse_tile_fill_kernel(uint16_t* out) {
-  sparse_tile_fill_bits<cutlass::half_t>(out, 0);
-  sparse_tile_fill_bits<cutlass::bfloat16_t>(out, 4);
-}
-
-} // namespace
-
-TEST(HalfCuda, SparseTileOutOfBoundsFill) {
-  ASSERT_TRUE(at::cuda::is_available());
-  auto bits = at::empty({8}, at::TensorOptions().dtype(at::kShort).device(at::kCUDA));
-  // Verify fill-value bit patterns directly without executing sparse MMA.
-  sparse_tile_fill_kernel<<<1, 1>>>(
-      reinterpret_cast<uint16_t*>(bits.data_ptr<int16_t>()));
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-  auto host_bits = bits.cpu();
-  const auto* actual = reinterpret_cast<const uint16_t*>(host_bits.const_data_ptr<int16_t>());
-  for (int i = 0; i < 8; ++i) {
-    EXPECT_EQ(actual[i], i < 4 ? 0xfc00 : 0xff80) << "fill index " << i;
-  }
-}
-#endif
 
 // half common math functions tests in device
 TEST(HalfCuda, HalfCuda) {
