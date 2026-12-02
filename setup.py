@@ -2001,7 +2001,7 @@ def main() -> None:
             # applying it would break the build (signature mismatch).
             fa_patches = [fa_patch_file]
             # FA key additionally covers the nested actlize submodule HEAD:
-            # the flash-attention command converts the bundled actlize too.
+            # the general conversion pass converts the bundled actlize too.
             fa_submodules = [fa_root, fa_actlize_root]
             # Canaries: tracked files rewritten by cudafy, covering all three
             # representative subtrees -- api (flash_api.cpp), kernel (a
@@ -2092,7 +2092,7 @@ def main() -> None:
                 # flex conversion (same pattern as the FA branch above): the
                 # FFA-level `git clean -fdx` (single f) skips nested repos, so
                 # stale converted files under include/ and tools/util/include
-                # would otherwise survive into the compat conversion.
+                # would otherwise survive into the general conversion.
                 _restore_pristine(actlize_root)
                 # FFA uses native ACTLIZE names; convert both with general mode.
                 run_cudafy_once(torch_root, fa_flex_root)

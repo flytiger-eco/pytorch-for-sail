@@ -11,8 +11,8 @@
 #
 # The submodule ships in PPU-original form (hggc runtime APIs); setup.py
 # converts it IN PLACE with third_party/cudafy-for-sail before this file is
-# processed (run_cudafy_once, same treatment as third_party/flash-attention
-# and third_party/cutlass).  The kernel-side cutlass3 headers come from the
+# processed (run_cudafy_once, general mode, same treatment as
+# third_party/flash-attention).  The kernel-side cutlass3 headers come from the
 # nested flex-flash-attention/csrc/actlize submodule (t-head/actlize v1.0.0),
 # cudafied in place by setup.py as well.
 #
@@ -86,15 +86,17 @@ endif()
 
 # setup.py runs the cudafy conversion before cmake configure; warn (not
 # fail) when its stamp is missing, e.g. on a pure-cmake reconfigure after
-# a `git submodule update` reset the tree.
+# a `git submodule update` reset the tree.  The stamp lives OUTSIDE the
+# submodule tree (build/cudafy-stamps/) so the conversion's git clean
+# cannot remove it.
 if(NOT EXISTS
-   "${FLEX_FLASH_ATTENTION_ROOT}/.cudafy-for-sail/flex-flash-attention-2.8.2.stamp")
+   "${PROJECT_SOURCE_DIR}/build/cudafy-stamps/flex-flash-attention.stamp")
   message(WARNING
           "flex_flash_attention sources at ${FLEX_FLASH_ATTENTION_ROOT} do not look "
-          "cudafied (no .cudafy-for-sail stamp); build torch via setup.py "
-          "or run third_party/cudafy-for-sail/cudafy.py flex-flash-attention "
-          "--version=2.8.2 on the tree, otherwise the kernel compile will "
-          "fail on hggc sources.")
+          "cudafied (no build/cudafy-stamps/flex-flash-attention.stamp); build torch "
+          "via setup.py or run third_party/cudafy-for-sail/cudafy.py general "
+          "third_party/flex-flash-attention on the tree, otherwise the kernel "
+          "compile will fail on hggc sources.")
 endif()
 
 set(FLEX_FLASH_ATTENTION_SO "${CMAKE_BINARY_DIR}/lib/libflex_flash_attention.so")
