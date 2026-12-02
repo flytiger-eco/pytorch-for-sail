@@ -9,12 +9,11 @@ ARG PYPI_INDEX_URL=https://mirrors.aliyun.com/pypi/simple
 ARG SAIL_PIP_INDEX=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple
 
 ARG SAIL_PACKAGES="\
-    torch==2.13.0+v0.1.0.ppu2.2.0 \
+    torch==2.13.0+v0.2.0.ppu2.2.1 \
     torchvision==0.28.0+v0.1.0.ppu2.2.0 \
-    triton==3.7.1+v0.1.0.ppu2.2.0 \
-    deep_ep==2.2.2+v0.1.0.ppu2.2.1"
+    triton==3.7.1+v0.1.0.ppu2.2.0"
 
-ARG PCCL_VERSION=2.2.2
+ARG PCCL_VERSION=2.2.3
 ARG PCCL_OS=ubuntu2404
 ARG PCCL_TARBALL=nccl-2.27.3-v13_${PCCL_OS}_sdk-v${PCCL_VERSION}.tar.gz
 ARG PCCL_URL=https://pkg.flytiger-eco.com/artifactory/generic-local/NCCL/v${PCCL_VERSION}/${PCCL_TARBALL}
@@ -38,6 +37,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         wget \
     && rm -rf /var/lib/apt/lists/* \
     && git config --global --add safe.directory '*'
+ENV PATH="/root/.cargo/bin:${PATH}"
+RUN curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.rustup.rs \
+        | sh -s -- -y --no-modify-path --profile minimal \
+    && rustc --version && cargo --version
 
 RUN set -eux; \
     if [ -n "${PCCL_URL:-}" ]; then \
