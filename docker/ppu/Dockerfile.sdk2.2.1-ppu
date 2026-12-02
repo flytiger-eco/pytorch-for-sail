@@ -11,9 +11,9 @@ ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
 ARG SAIL_PIP_INDEX=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple
 ARG SAIL_PACKAGES="\
     triton==3.6.0+v0.4.0.ppu2.2.0 \
-    torch==2.11.0+v0.2.0.ppu2.2.0"
+    torch==2.11.0+v0.2.0.ppu2.2.1"
 
-ARG PCCL_VERSION=2.2.2
+ARG PCCL_VERSION=2.2.3
 ARG PCCL_OS=ubuntu2404
 ARG PCCL_TARBALL=nccl-2.27.3-v13_${PCCL_OS}_sdk-v${PCCL_VERSION}.tar.gz
 ARG PCCL_URL=https://pkg.flytiger-eco.com/artifactory/generic-local/NCCL/v${PCCL_VERSION}/${PCCL_TARBALL}
