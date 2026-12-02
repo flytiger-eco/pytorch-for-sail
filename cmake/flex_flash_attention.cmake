@@ -129,9 +129,12 @@ foreach(_arg ${_fa_include_args})
   string(APPEND _fa_quoted_includes " '${_arg}'")
 endforeach()
 
-# Rebuild the so when library sources change.  Globbed at configure time:
-# add/remove files in the library then re-run cmake configure.
-file(GLOB_RECURSE _fa_src_files
+# Rebuild the so when library sources change.  Globbed at configure time;
+# CONFIGURE_DEPENDS makes ninja re-glob on every build, so a cudafy
+# re-conversion that renames files AFTER configure (e.g. a submodule pin
+# bump: floating_point_hgrtc.h -> floating_point_nvrtc.h) re-runs cmake
+# instead of leaving stale missing-input edges in build.ninja.
+file(GLOB_RECURSE _fa_src_files CONFIGURE_DEPENDS
      "${_fa_module_dir}/csrc/*"
      "${_fa_module_dir}/instantiations/*"
      "${_fa_module_dir}/include/*")
