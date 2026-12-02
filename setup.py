@@ -1721,49 +1721,6 @@ def apply_patch(patch_file: str, target_root: str) -> None:
             sys.exit(1)
 
 
-def _apply_cudafy_engine_patch(patch_file: str, cudafy_root: str) -> None:
-    """Idempotently bring the cudafy engine tree to the patched state.
-
-    The cudafy submodule stays at the official pin (fe5b433); the unmerged
-    PR #27 delta (former temporary pin 83bd16e) lives in-tree as a patch
-    file, same idea as flash_attention_namespace_config.patch for FA.
-    Unlike the FA/FFA target trees, the engine tree is never
-    _restore_pristine'd, so this must be a no-op when already applied.
-    `git apply` is used instead of `patch -p1` because the delta creates
-    sdk_map.py with mode 100755 and deletes files; patch(1) would miss the
-    exec bit and leave the tree non-equivalent to 83bd16e.
-    Probe order: --reverse --check (success == already applied, skip),
-    then --check preflight + apply. A half-patched tree fails both probes
-    and aborts loudly instead of half-applying.
-    """
-    if not os.path.isfile(patch_file):
-        raise FileNotFoundError(f"The patch file doesn't exist: {patch_file}")
-
-    def _git_apply(*args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            ["git", "apply", *args, patch_file],
-            cwd=cudafy_root,
-            capture_output=True,
-            text=True,
-        )
-
-    if _git_apply("--reverse", "--check").returncode == 0:
-        print(f"cudafy engine patch already applied, skipping: {patch_file}")
-        return
-    check = _git_apply("--check")
-    if check.returncode != 0:
-        print(check.stderr or check.stdout)
-        raise RuntimeError(
-            "cudafy engine tree is neither pristine nor fully patched, "
-            f"refusing to apply: {patch_file}"
-        )
-    applied = _git_apply()
-    if applied.returncode != 0:
-        print(applied.stderr or applied.stdout)
-        sys.exit(1)
-    print(f"Apply cudafy engine patch: {patch_file}")
-
-
 def _missing_submodule_error(torch_root: str, submodule_path: str) -> FileNotFoundError:
     return FileNotFoundError(
         "Required third-party source is missing: "
@@ -1836,12 +1793,10 @@ def _cudafy_stamp_key(
     cudafy_root = os.path.join(torch_root, "third_party", "cudafy-for-sail")
     parts = [f"head:{r}:{_git_head_sha(r)}" for r in submodule_roots]
     parts.append(f"head:{cudafy_root}:{_git_head_sha(cudafy_root)}")
-    # Hash every engine script (cudafy.py/general.py/sdk_map.py/compile_chain.py
-    # plus the compat/ profiles added by cudafy PR #27): local edits do not move
-    # HEAD but do change the conversion output.
+    # Invalidate the cache when the build entry point or engine rules change.
+    parts.append(f"setup:{_sha256_of_file(os.path.join(torch_root, 'setup.py'))}")
     for script in sorted(
-        glob.glob(os.path.join(cudafy_root, "*.py"))
-        + glob.glob(os.path.join(cudafy_root, "compat", "*.py"))
+        glob.glob(os.path.join(cudafy_root, "**", "*.py"), recursive=True)
     ):
         parts.append(f"script:{os.path.relpath(script, cudafy_root)}:{_sha256_of_file(script)}")
     for patch in patch_files:
@@ -1916,8 +1871,6 @@ def write_cudafy_stamp(
 
 def run_cudafy_once(
     torch_root: str,
-    command: str,
-    version: str,
     target_root: str,
 ) -> None:
     cudafy_script = os.path.join(
@@ -1936,10 +1889,8 @@ def run_cudafy_once(
 
     target_arg = os.path.relpath(target_root, torch_root)
     cudafy_arg = os.path.relpath(cudafy_script, torch_root)
-    cli_version = (
-        version[1:] if command == "actlize" and version.startswith("v") else version
-    )
-    cmd = ["python3", cudafy_arg, command, f"--version={cli_version}", target_arg]
+    # General mode converts the SDK/build chain, preserving native ACTLIZE.
+    cmd = [sys.executable, cudafy_arg, "general", target_arg]
     print(f"Run cudafy: {' '.join(cmd)}")
     subprocess.run(cmd, cwd=torch_root, check=True)
 
@@ -2019,16 +1970,7 @@ def main() -> None:
         if not os.path.exists(cudafy_root):
             raise _missing_submodule_error(torch_root, "third_party/cudafy-for-sail")
 
-        # Patch the cudafy engine itself BEFORE any stamp check / conversion:
-        # the submodule guards the official pin fe5b433, and the unmerged
-        # PR #27 delta (former temporary pin 83bd16e) is applied from an
-        # in-tree patch file, decoupling us from the upstream merge schedule.
-        # The patch hash joins every stamp key below, so editing the patch
-        # invalidates the FA/FFA conversion stamps (the key already hashes
-        # the engine *.py / compat/*.py scripts; the patch hash additionally
-        # covers non-script payload such as unmapped_sdk_tokens.txt).
-        cudafy_patch_file = os.path.join(patch_root, "cudafy_ffa_compat.patch")
-        _apply_cudafy_engine_patch(cudafy_patch_file, cudafy_root)
+        # Use the pinned cudafy main revision without the legacy engine compat patch.
 
         # NOTE: the former unconditional actlize v0.8.0 conversion of
         # cutlass/include was removed here: the pin moved to community
@@ -2057,7 +1999,7 @@ def main() -> None:
             # is intentionally NOT ported: the 2.11 attention.cu
             # mha_varlen_fwd call site passes no num_splits argument, so
             # applying it would break the build (signature mismatch).
-            fa_patches = [fa_patch_file, cudafy_patch_file]
+            fa_patches = [fa_patch_file]
             # FA key additionally covers the nested actlize submodule HEAD:
             # the flash-attention command converts the bundled actlize too.
             fa_submodules = [fa_root, fa_actlize_root]
@@ -2093,28 +2035,8 @@ def main() -> None:
                 # (single f) skips nested repos, so restoring only include/
                 # would leave stale converted files behind.
                 _restore_pristine(fa_actlize_root)
-                run_cudafy_once(
-                    torch_root,
-                    "flash-attention",
-                    "2.7.2",
-                    fa_root,
-                )
-                # Idempotent redundancy: the cudafy general engine's
-                # flash-attention command (current pin: see .gitmodules)
-                # already converts the bundled actlize (general engine,
-                # content-compare writes). Keep this explicit step to reuse
-                # its restore plumbing: it re-pristinizes include/ and
-                # re-converts it (plus tools/util/include via cudafy's
-                # _extra_roots), yielding the same deterministic output.
-                # The nested actlize is the FA-bundled 1.0.0 gitlink, used
-                # as-is (not overridden); general-only conversion suffices,
-                # no --compat profile is needed.
-                run_cudafy_once(
-                    torch_root,
-                    "actlize",
-                    "1.0.0",
-                    fa_actlize_include_root,
-                )
+                # Convert FA and its bundled ACTLIZE in a single recursive general pass.
+                run_cudafy_once(torch_root, fa_root)
                 apply_patch(fa_patch_file, fa_root)
                 write_cudafy_stamp(
                     torch_root,
@@ -2150,17 +2072,15 @@ def main() -> None:
                     fa_flex_root, "instantiations", "flex_flash_attention_fwd_sm89_hdim64.cu"
                 ),
                 os.path.join(actlize_include_root, "cute", "config.hpp"),
-                # compat-generated untracked wrapper (cudafy PR #27): a bare
-                # `git clean` would remove it while tracked canaries still
-                # match, so guard it as a canary too (same rationale as the
-                # FA branch's namespace_config.h).
-                os.path.join(actlize_include_root, "cute", "arch", "copy_sm80.hpp"),
+                # Keep native PPU interfaces without generating legacy compat wrappers.
+                os.path.join(actlize_include_root, "cute", "arch", "copy_ppu.hpp"),
+                os.path.join(actlize_include_root, "cutlass", "kernel_hardware_info.h"),
             ]
             if cudafy_stamp_hit(
                 torch_root,
                 "flex-flash-attention",
                 flex_submodules,
-                [cudafy_patch_file],
+                [],
                 flex_canaries,
             ):
                 print(
@@ -2174,22 +2094,13 @@ def main() -> None:
                 # stale converted files under include/ and tools/util/include
                 # would otherwise survive into the compat conversion.
                 _restore_pristine(actlize_root)
-                # The cudafy engine (current pin: see .gitmodules, PR #27)
-                # has a dedicated self-contained flex-flash-attention compat
-                # entry: it converts the outer FFA tree via the general SDK
-                # rules AND the nested actlize 1.0.0 headers via the compat
-                # profile (renames/aliases/wrappers) in one pass. Do NOT run
-                # a second `actlize` conversion afterwards: that would
-                # re-pristinize include/ and re-convert it with the general
-                # engine, destroying the compat-generated artifacts.
-                run_cudafy_once(
-                    torch_root, "flex-flash-attention", "2.8.2", fa_flex_root
-                )
+                # FFA uses native ACTLIZE names; convert both with general mode.
+                run_cudafy_once(torch_root, fa_flex_root)
                 write_cudafy_stamp(
                     torch_root,
                     "flex-flash-attention",
                     flex_submodules,
-                    [cudafy_patch_file],
+                    [],
                     flex_canaries,
                 )
     install_requires = [
