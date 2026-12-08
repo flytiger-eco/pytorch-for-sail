@@ -301,15 +301,15 @@ class TestChunkCat(TestCase):
     @parametrize("disabled", [False, True])
     def test_routing(self, device, disabled):
         if not getattr(torch.version, "ppu", None):
-            self.skipTest("需要 USE_PPU 构建")
+            self.skipTest("requires a USE_PPU build")
         prop = torch.cuda.get_device_properties(device)
         if (prop.major, prop.minor) != (8, 9):
-            self.skipTest("需要 PPU 890")
+            self.skipTest("requires PPU 890")
         if (
             torch.profiler.ProfilerActivity.CUDA
             not in torch.profiler.supported_activities()
         ):
-            self.skipTest("需要 CUDA kernel tracing")
+            self.skipTest("requires CUDA kernel tracing")
         script = r'''
 import torch
 fast = "ppu_chunk_cat_float_vector_kernel"
@@ -376,7 +376,7 @@ class TestChunkCatProfilerSupport(TestCase):
             ),
             mock.patch.object(subprocess, "run") as run,
         ):
-            with self.assertRaisesRegex(SkipTest, "需要 CUDA kernel tracing"):
+            with self.assertRaisesRegex(SkipTest, "requires CUDA kernel tracing"):
                 ROUTING_TEST(self, "cuda:0", disabled)
             run.assert_not_called()
 
