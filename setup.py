@@ -1869,10 +1869,100 @@ def write_cudafy_stamp(
     print(f"Wrote cudafy stamp: {stamp_path}")
 
 
+# Commands understood by cudafy.py. The per-repo names (actlize,
+# flash-attention, ...) are kept as aliases by the general engine and survive
+# here only for the backwards-compatible 4-argument call shape below.
+_CUDAFY_COMMANDS = frozenset(
+    {
+        "general",
+        "actlize",
+        "flash-attention",
+        "flex-flash-attention",
+        "deepgemm",
+        "flashmla",
+        "xformers",
+    }
+)
+
+# Targets already converted in this process. A caller replaying the legacy
+# per-repo sequence (e.g. the FFA tree followed by its nested actlize/include)
+# must not restore-and-reconvert a subtree the recursive general pass already
+# covered: _restore_pristine would throw the converted files away first.
+_CUDAFY_CONVERTED_TARGETS: list[str] = []
+
+
 def run_cudafy_once(
     torch_root: str,
-    target_root: str,
+    command: str | None = None,
+    version: str | None = None,
+    target_root: str | None = None,
 ) -> None:
+    """Convert one subtree in place with the cudafy general engine.
+
+    Two call shapes are accepted:
+
+      run_cudafy_once(torch_root, target_root)                    # current
+      run_cudafy_once(torch_root, command, version, target_root)  # legacy
+
+    The 4-argument shape is the interface of the per-repo cudafy engine
+    (pins up to fe5b433) and is still used by other branches / forks (e.g.
+    PyTorch-for-SAIL 2.13) and by out-of-tree build wrappers. The general
+    engine (c5981b2+) folded every per-repo script into one
+    version-independent rule set, so `command` and `version` no longer select
+    an implementation: they are validated, reported, and then dropped in
+    favour of `general <target_root>`. Accepting the old shape keeps existing
+    callers working; executing only `general` keeps both shapes producing
+    byte-identical conversions.
+    """
+    if target_root is None:
+        # 2-argument form: the second positional is the target subtree.
+        if command is None or version is not None:
+            raise TypeError(
+                "run_cudafy_once() expects (torch_root, target_root) or "
+                "(torch_root, command, version, target_root)"
+            )
+        if command in _CUDAFY_COMMANDS and not os.path.isdir(command):
+            raise TypeError(
+                f"run_cudafy_once() got the legacy command name '{command}' "
+                "where a target path was expected; pass "
+                "(torch_root, command, version, target_root)"
+            )
+        target_root = command
+        command = None
+    elif command is None:
+        if version is not None:
+            raise TypeError(
+                "run_cudafy_once() got version without command; pass "
+                "(torch_root, target_root) for the current call shape"
+            )
+    elif not version:
+        raise TypeError(
+            "legacy run_cudafy_once(torch_root, command, version, "
+            "target_root) requires a non-empty version"
+        )
+
+    if command is not None:
+        if command not in _CUDAFY_COMMANDS:
+            raise ValueError(
+                f"Unknown cudafy command '{command}'; known commands: "
+                f"{sorted(_CUDAFY_COMMANDS)}"
+            )
+        # Version selectors used to pick a per-repo script; the general rules
+        # are version-independent, so the pair is informational from here on.
+        print(
+            f"Legacy cudafy call: command='{command}', version='{version}' "
+            f"-> general (version-independent rules)"
+        )
+
+    target_real = os.path.realpath(target_root)
+    for done in _CUDAFY_CONVERTED_TARGETS:
+        if target_real == done or target_real.startswith(done + os.sep):
+            print(
+                f"Skip cudafy: {target_root} already converted by the general "
+                f"pass over {done}"
+            )
+            return
+
     cudafy_script = os.path.join(
         torch_root, "third_party", "cudafy-for-sail", "cudafy.py"
     )
@@ -1892,7 +1982,18 @@ def run_cudafy_once(
     # General mode converts the SDK/build chain, preserving native ACTLIZE.
     cmd = [sys.executable, cudafy_arg, "general", target_arg]
     print(f"Run cudafy: {' '.join(cmd)}")
-    subprocess.run(cmd, cwd=torch_root, check=True)
+    try:
+        subprocess.run(cmd, cwd=torch_root, check=True)
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(
+            f"cudafy conversion failed (exit {exc.returncode}): {' '.join(cmd)}\n"
+            "If the output reports an invalid choice for 'general', the "
+            "third_party/cudafy-for-sail submodule predates the general "
+            "engine (c5981b2+): setup.py and the submodule pin must be "
+            "updated together."
+        ) from exc
+
+    _CUDAFY_CONVERTED_TARGETS.append(target_real)
 
 
 def check_path_exists(path: str) -> None:
