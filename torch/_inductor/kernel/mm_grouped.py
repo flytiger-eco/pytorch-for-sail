@@ -54,15 +54,17 @@ _NV_CONFIGS = [
             "BLOCK_N": block_size_n,
             "BLOCK_K": block_size_k,
             "NUM_CONSUMER_GROUPS": 1,
+            "CTAS_PER_SM": ctas_per_sm,
         },
         num_stages=num_stages,
         num_warps=num_warps,
     )
     for block_size_m in [16, 32, 64, 128]
     for block_size_n in [64, 128, 256]
-    for block_size_k in [64, 128, 256]
+    for block_size_k in [32, 64, 128, 256]
     for num_stages in [3, 4]
     for num_warps in [4, 8]
+    for ctas_per_sm in [1, 2, 4]
 ]
 
 
@@ -222,7 +224,13 @@ def can_use_triton_kernel(
 ) -> bool:
     if not (
         torch.cuda.is_available()
-        and torch.cuda.get_device_capability() >= (9, 0)
+        and (
+            torch.cuda.get_device_capability() >= (9, 0)
+            or (
+                torch.version.ppu
+                and torch.cuda.get_device_capability() >= (8, 0)
+            )
+        )
         and not torch.version.hip
     ):
         return False
@@ -381,7 +389,7 @@ def _tuned_grouped_mm_common(
         use_tma_load = (
             triton_has_make_tensor_descriptor
             or triton_has_experimental_make_tensor_descriptor
-        )
+        ) and torch.cuda.get_device_capability() >= (9, 0)
         kwargs = {
             "SCALED": scaled,
             "A_IS_2D": a_is_2d,
@@ -397,6 +405,10 @@ def _tuned_grouped_mm_common(
         for config in early_config_prune(
             g, m, mat_a.dtype.itemsize, grouped_mm_configs(), kwargs
         ):
+            cfg_kwargs = dict(config.kwargs)
+            cfg_kwargs["EVEN_K"] = (
+                not has_free_symbols((k,)) and k % cfg_kwargs["BLOCK_K"] == 0
+            )
             kernel_template.maybe_append_choice(
                 choices,
                 input_nodes=input_nodes,
@@ -404,7 +416,7 @@ def _tuned_grouped_mm_common(
                 num_stages=config.num_stages,
                 num_warps=config.num_warps,
                 **kwargs,
-                **config.kwargs,
+                **cfg_kwargs,
             )
 
     if use_blackwell_cutedsl_grouped_mm(
