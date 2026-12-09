@@ -99,7 +99,7 @@ index 00000000000..fcfea028d30
 +    sys.exit(main())
 diff --git a/tools/cudafy_compat/convert.py b/tools/cudafy_compat/convert.py
 new file mode 100644
-index 00000000000..35e72534f3e
+index 00000000000..7e2461044b7
 --- /dev/null
 +++ b/tools/cudafy_compat/convert.py
 @@ -0,0 +1,519 @@
@@ -229,7 +229,7 @@ index 00000000000..35e72534f3e
 +        _apply_patch(namespace_patch, fa_root)
 +
 +    flash_api = Path(fa_root, "csrc", "flash_attn", "flash_api.cpp")
-+    if flash_api.is_file() and "num_splits is not supported on PPU" in flash_api.read_text(
++    if flash_api.is_file() and "Zhenwu PPU varlen attention supports num_splits=0 or 1 only." in flash_api.read_text(
 +        encoding="utf-8", errors="replace"
 +    ):
 +        print("flash-attention num_splits guard already applied, skipping.")
@@ -844,28 +844,151 @@ index 00000000000..6fcc842cdc1
 ++#endif // FLASH_NAMESPACE_CONFIG_H
 diff --git a/tools/cudafy_compat/patches/flash_attention_num_splits_guard.patch b/tools/cudafy_compat/patches/flash_attention_num_splits_guard.patch
 new file mode 100644
-index 00000000000..5156c0847c6
+index 00000000000..1a56e9fb333
 --- /dev/null
 +++ b/tools/cudafy_compat/patches/flash_attention_num_splits_guard.patch
-@@ -0,0 +1,16 @@
-+diff --git a/csrc/flash_attn/flash_api.cpp b/csrc/flash_attn/flash_api.cpp
-+--- a/csrc/flash_attn/flash_api.cpp
-++++ b/csrc/flash_attn/flash_api.cpp
-+@@ -595,7 +595,11 @@ mha_varlen_fwd(const at::Tensor &q_,  // total_q x num_heads x head_size, total_
+@@ -0,0 +1,139 @@
++--- a/csrc/flash_attn/flash_api.cpp	2026-12-09 14:25:03.986535190 +0800
+++++ b/csrc/flash_attn/flash_api.cpp	2026-12-09 14:25:52.277854185 +0800
++@@ -595,7 +595,12 @@
 +                int window_size_right,
 +                const float softcap,
 +                const bool return_softmax,
 +-               std::optional<at::Generator> gen_) {
 ++               std::optional<at::Generator> gen_,
 ++               int num_splits) {
-++    TORCH_CHECK(num_splits == 0,
-++        "num_splits is not supported on PPU platform. "
-++        "Please use num_splits=0 (default) for PPU builds.");
+++    TORCH_CHECK(num_splits == 0 || num_splits == 1,
+++        "Zhenwu PPU varlen attention supports num_splits=0 or 1 only.");
+++    TORCH_CHECK(num_splits != 1 || p_dropout == 0.0f,
+++        "num_splits=1 requires dropout_p=0 on Zhenwu PPU.");
 + #else
 + std::vector<at::Tensor>
 + mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \sum_{i=0}^{b} s_i
++@@ -624,7 +629,10 @@
++     at::Tensor q = q_;
++     at::Tensor k = k_;
++     at::Tensor v = v_;
+++#else
+++    const int num_splits = 0;
++ #endif
+++    const bool single_split = num_splits == 1;
++ 
++     // Otherwise the kernel will be launched from cuda:0 device
++     at::cuda::CUDAGuard device_guard{q.device()};
++@@ -681,14 +689,14 @@
++     const int page_block_size = !paged_KV ? 1 : k.size(1);
++     TORCH_CHECK(!paged_KV || page_block_size % 256 == 0, "Paged KV cache block size must be divisible by 256");
++ 
++-    if (max_seqlen_q == 1 && !alibi_slopes_.has_value()) { is_causal = false; }  // causal=true is the same as causal=false in this case
+++    if (!single_split && max_seqlen_q == 1 && !alibi_slopes_.has_value()) { is_causal = false; }  // causal=true is the same as causal=false in this case
++     if (is_causal) { window_size_right = 0; }
++ 
++     void *cu_seqlens_q_d = cu_seqlens_q.data_ptr();
++ 
++     // Faster to transpose q from (b, 1, (nheads_kv ngroups), d) to (b, ngroups, nheads_kv, d) in this case
++     // H/t Daniel Haziza
++-    const int seqlenq_ngroups_swapped = max_seqlen_q == 1 && num_heads > num_heads_k && window_size_left < 0 && window_size_right < 0 && p_dropout == 0.f && head_size % 8 == 0 && !alibi_slopes_.has_value();
+++    const int seqlenq_ngroups_swapped = !single_split && max_seqlen_q == 1 && num_heads > num_heads_k && window_size_left < 0 && window_size_right < 0 && p_dropout == 0.f && head_size % 8 == 0 && !alibi_slopes_.has_value();
++     const int ngroups = num_heads / num_heads_k;
++     if (seqlenq_ngroups_swapped) {
++         q = q.reshape({batch_size, num_heads_k, ngroups, head_size}).transpose(1, 2).reshape({batch_size * ngroups, num_heads_k, head_size});
++@@ -704,8 +712,9 @@
++     TORCH_CHECK(head_size % 8 == 0, "query, key, value, and out_ must have a head_size that is a multiple of 8");
++     TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
++ 
++-    if (window_size_left >= max_seqlen_k) { window_size_left = -1; }
++-    if (window_size_right >= max_seqlen_k) { window_size_right = -1; }
+++    if (window_size_left >= 0 && window_size_right < 0) {
+++        window_size_right = std::max(max_seqlen_q, max_seqlen_k);
+++    }
++ 
++     CHECK_SHAPE(q, total_q, num_heads, head_size);
++     if (!paged_KV) {
++@@ -786,6 +795,7 @@
++                      seqlenq_ngroups_swapped,
++                      /*unpadded_lse*/true);
++     params.total_q = total_q;
+++    params.num_splits = num_splits;
++ 
++     if (paged_KV) {
++         params.block_table = block_table.data_ptr<int>();
++@@ -796,12 +806,12 @@
++     params.page_block_size = page_block_size;
++     // Keep references to these tensors to extend their lifetime
++     at::Tensor softmax_lse_accum, out_accum;
++-    if (seqlenq_ngroups_swapped) {
+++    if (seqlenq_ngroups_swapped || single_split) {
++         // Only apply split-k for decoding
++         std::tie(softmax_lse_accum, out_accum) =
++             set_params_splitkv(params, batch_size, num_heads, head_size,
++                                max_seqlen_k, max_seqlen_q, head_size_rounded,
++-                               p_dropout, /*num_splits*/ 0, get_num_sm(get_current_device()), opts);
+++                               p_dropout, num_splits, get_num_sm(get_current_device()), opts);
++     }
++ 
++ #ifdef USE_PYTORCH_SDPA
++@@ -857,9 +867,9 @@
++     }
++     ppu::fmha::ProfilingInterface::Instance().instrument(true, fmha_prof_params);
++ 
++-    if (max_seqlen_k > 0) {
+++    if (max_seqlen_k > 0 && max_seqlen_q > 0) {
++         auto stream = at::cuda::getCurrentCUDAStream().stream();
++-        run_mha_fwd(params, stream, paged_KV);
+++        run_mha_fwd(params, stream, paged_KV || single_split);
++     } else {
++         // If seqlen_k == 0, then we have an empty tensor. We need to set the output to 0.
++         out.zero_();
++@@ -1283,8 +1293,9 @@
++     const int seqlen_q_rounded = round_multiple(max_seqlen_q, 128);
++     const int seqlen_k_rounded = round_multiple(max_seqlen_k, 128);
++ 
++-    if (window_size_left >= max_seqlen_k) { window_size_left = -1; }
++-    if (window_size_right >= max_seqlen_k) { window_size_right = -1; }
+++    if (window_size_left >= 0 && window_size_right < 0) {
+++        window_size_right = std::max(max_seqlen_q, max_seqlen_k);
+++    }
++ 
++     CHECK_SHAPE(q, total_q, num_heads, head_size);
++     CHECK_SHAPE(k, total_k, num_heads_k, head_size);
++--- a/csrc/flash_attn/src/flash_fwd_kernel.h	2026-12-09 14:25:04.015103827 +0800
+++++ b/csrc/flash_attn/src/flash_fwd_kernel.h	2026-12-09 14:25:37.037970971 +0800
++@@ -629,8 +629,14 @@
++         Tensor gOaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementO *>(Split ? params.oaccum_ptr : params.o_ptr) + (Split ? row_offset_oaccum : row_offset_o)),
++                                       Shape<Int<kBlockM>, Int<kHeadDim>>{},
++                                      make_stride(Split ? kHeadDim : params.o_row_stride, _1{}));
++-        Tensor gLSEaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum *>(Split ? params.softmax_lseaccum_ptr : params.softmax_lse_ptr) + row_offset_lseaccum),
++-                                      Shape<Int<kBlockM>>{}, Stride<_1>{});
+++        auto gLSEaccum = [&] {
+++            if constexpr (Split) {
+++                return make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum *>(params.softmax_lseaccum_ptr) + row_offset_lseaccum),
+++                                   Shape<Int<kBlockM>>{}, Stride<_1>{});
+++            } else {
+++                return get_lse_tile<ElementAccum, Params, kBlockM, Is_even_MN>(params, bidb, bidh, m_block, binfo);
+++            }
+++        }();
++ 
++         GmemTiledCopyO gmem_tiled_copy_Oaccum;
++         auto gmem_thr_copy_Oaccum = gmem_tiled_copy_Oaccum.get_thread_slice(tidx);
++@@ -1172,8 +1178,14 @@
++     Tensor gOaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementO *>(Split ? params.oaccum_ptr : params.o_ptr) + (Split ? row_offset_oaccum : row_offset_o)),
++                                  Shape<Int<kBlockM>, Int<kHeadDim>>{},
++                                  make_stride(Split ? kHeadDim : params.o_row_stride, _1{}));
++-    Tensor gLSEaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum *>(Split ? params.softmax_lseaccum_ptr : params.softmax_lse_ptr) + row_offset_lseaccum),
++-                                   Shape<Int<kBlockM>>{}, Stride<_1>{});
+++    auto gLSEaccum = [&] {
+++        if constexpr (Split) {
+++            return make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum *>(params.softmax_lseaccum_ptr) + row_offset_lseaccum),
+++                               Shape<Int<kBlockM>>{}, Stride<_1>{});
+++        } else {
+++            return get_lse_tile<ElementAccum, Params, kBlockM, Is_even_MN>(params, bidb, bidh, m_block, binfo);
+++        }
+++    }();
++     // if (tidx == 0) { printf("row_offset_o = %d, bidh = %d, gOaccum = %p\n", row_offset_o, bidh, gOaccum.data()); }
++ 
++     GmemTiledCopyO gmem_tiled_copy_Oaccum;
 diff --git a/tools/sailify/__main__.py b/tools/sailify/__main__.py
-index af48a7387e3..f2c1b19d6df 100644
+index 5921e4c70b4..d8aae78b5be 100644
 --- a/tools/sailify/__main__.py
 +++ b/tools/sailify/__main__.py
 @@ -20,6 +20,15 @@ def main() -> int:
@@ -884,7 +1007,7 @@ index af48a7387e3..f2c1b19d6df 100644
      parser.add_argument(
          "--force",
          action="store_true",
-@@ -34,6 +43,29 @@ def main() -> int:
+@@ -52,6 +61,29 @@ def main() -> int:
  
      source_root = Path(args.source_root) if args.source_root else Path.cwd()
  
@@ -915,10 +1038,10 @@ index af48a7387e3..f2c1b19d6df 100644
  
      try:
 diff --git a/tools/sailify/convert.py b/tools/sailify/convert.py
-index 48d037b0268..f99341a80f8 100644
+index c047fba6768..578cb5fe558 100644
 --- a/tools/sailify/convert.py
 +++ b/tools/sailify/convert.py
-@@ -490,6 +490,8 @@ def apply_all_patches(source_root: Path) -> None:
+@@ -574,6 +574,8 @@ def apply_all_patches(source_root: Path) -> None:
      """Apply all third-party patches required for SAIL builds."""
      torch_root = str(source_root)
      patch_root = os.path.join(torch_root, "third_party")
