@@ -54,21 +54,42 @@ _NV_CONFIGS = [
             "BLOCK_N": block_size_n,
             "BLOCK_K": block_size_k,
             "NUM_CONSUMER_GROUPS": 1,
-            "CTAS_PER_SM": ctas_per_sm,
+            "CTAS_PER_SM": 1,
         },
         num_stages=num_stages,
         num_warps=num_warps,
     )
     for block_size_m in [16, 32, 64, 128]
     for block_size_n in [64, 128, 256]
-    for block_size_k in [32, 64, 128, 256]
+    for block_size_k in [64, 128, 256]
     for num_stages in [3, 4]
     for num_warps in [4, 8]
+]
+
+_PPU_CONFIGS = [
+    Config(
+        {
+            **config.kwargs,
+            "BLOCK_K": block_size_k,
+            "CTAS_PER_SM": ctas_per_sm,
+        },
+        num_stages=config.num_stages,
+        num_warps=config.num_warps,
+    )
+    for config in _NV_CONFIGS
+    if config.kwargs["BLOCK_K"] == 64
+    for block_size_k in [32, 64, 128, 256]
     for ctas_per_sm in [1, 2, 4]
 ]
 
 
-def grouped_mm_configs():
+def grouped_mm_configs(device=None, use_tma_load=False):
+    if (
+        getattr(torch.version, "ppu", None)
+        and not use_tma_load
+        and torch.cuda.get_device_capability(device) == (8, 9)
+    ):
+        return _PPU_CONFIGS
     return _NV_CONFIGS
 
 
@@ -225,10 +246,10 @@ def can_use_triton_kernel(
     if not (
         torch.cuda.is_available()
         and (
-            torch.cuda.get_device_capability() >= (9, 0)
+            torch.cuda.get_device_capability(mat_a.get_device()) >= (9, 0)
             or (
-                torch.version.ppu
-                and torch.cuda.get_device_capability() >= (8, 0)
+                getattr(torch.version, "ppu", None)
+                and torch.cuda.get_device_capability(mat_a.get_device()) >= (8, 0)
             )
         )
         and not torch.version.hip
@@ -389,7 +410,7 @@ def _tuned_grouped_mm_common(
         use_tma_load = (
             triton_has_make_tensor_descriptor
             or triton_has_experimental_make_tensor_descriptor
-        ) and torch.cuda.get_device_capability() >= (9, 0)
+        ) and torch.cuda.get_device_capability(mat_a.get_device()) >= (9, 0)
         kwargs = {
             "SCALED": scaled,
             "A_IS_2D": a_is_2d,
@@ -403,11 +424,18 @@ def _tuned_grouped_mm_common(
         }
 
         for config in early_config_prune(
-            g, m, mat_a.dtype.itemsize, grouped_mm_configs(), kwargs
+            g,
+            m,
+            mat_a.dtype.itemsize,
+            grouped_mm_configs(mat_a.get_device(), use_tma_load),
+            kwargs,
         ):
             cfg_kwargs = dict(config.kwargs)
+            # In 2D x 2D, offsets determine each group's K, not the total K.
             cfg_kwargs["EVEN_K"] = (
-                not has_free_symbols((k,)) and k % cfg_kwargs["BLOCK_K"] == 0
+                not (a_is_2d and b_is_2d)
+                and not has_free_symbols((k,))
+                and k % cfg_kwargs["BLOCK_K"] == 0
             )
             kernel_template.maybe_append_choice(
                 choices,

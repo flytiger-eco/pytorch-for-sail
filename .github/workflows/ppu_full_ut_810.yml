@@ -15,7 +15,7 @@ permissions:
   actions: read
 
 env:
-  IMAGE: pkg.flytiger-eco.com/docker_release/ppu:sdk2.2.0-cuda13.0-ubuntu24-py312-20261001
+  IMAGE: pkg.flytiger-eco.com/docker_release/ppu:sdk2.2.1-cuda13.0-ubuntu24-py312-20261103
   NAMESPACE: ppu-sched
   HOST_VOLUMES: "/nas_aisw:/nas_aisw,/wl_nas:/mnt/wl_nas"
   SOURCE_DIR: /workspace/source
@@ -147,7 +147,7 @@ jobs:
         run: rm -rf .git
 
       - name: "810E 单卡 (1 PPU) CUDA 全量 UT (shard 1/2)"
-        uses: flytiger-eco/ppu-distributed-action@main
+        uses: flytiger-eco/shared-workflows/cluster-task@main
         with:
           nnodes: 0
           nproc_per_node: 1
@@ -163,6 +163,8 @@ jobs:
             PIP_INDEX="${{ env.PIP_INDEX }}" \
             TRITON_INDEX="${{ env.PIP_INDEX }}" \
             TRITON_VERSION="${{ env.TRITON_VERSION }}" \
+            PPU_BOARD="810" \
+            PPU_BRANCH="${{ github.ref_name }}" \
             SHARD_NUMBER="1" \
             NUM_TEST_SHARDS="2" \
             bash ${{ env.SOURCE_DIR }}/.ci/ppu/full_ut_test.sh
@@ -279,7 +281,7 @@ jobs:
         run: rm -rf .git
 
       - name: "810E 单卡 (1 PPU) CUDA 全量 UT (shard 2/2)"
-        uses: flytiger-eco/ppu-distributed-action@main
+        uses: flytiger-eco/shared-workflows/cluster-task@main
         with:
           nnodes: 0
           nproc_per_node: 1
@@ -295,6 +297,8 @@ jobs:
             PIP_INDEX="${{ env.PIP_INDEX }}" \
             TRITON_INDEX="${{ env.PIP_INDEX }}" \
             TRITON_VERSION="${{ env.TRITON_VERSION }}" \
+            PPU_BOARD="810" \
+            PPU_BRANCH="${{ github.ref_name }}" \
             SHARD_NUMBER="2" \
             NUM_TEST_SHARDS="2" \
             bash ${{ env.SOURCE_DIR }}/.ci/ppu/full_ut_test.sh
