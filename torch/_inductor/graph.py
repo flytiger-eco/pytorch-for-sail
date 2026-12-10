@@ -97,7 +97,6 @@ from .lowering import (
     make_fallback,
     maybe_layout_constraints,
     needs_realized_inputs,
-    PendingSharedReadCat,
     require_contiguous,
     tag_to_layout_constraint,
     unsupported_output_tensor,
@@ -134,6 +133,7 @@ if TYPE_CHECKING:
 
     from .codegen.wrapper import PythonWrapperCodegen
     from .dependencies import Dep
+    from .ppu_shared_read_cat import PendingSharedReadCat
     from .scheduler import BaseSchedulerNode
 
     CompiledModule = ModuleType | FileBackedGraphModule
@@ -365,6 +365,8 @@ class GraphLowering(torch.fx.Interpreter):
     """Lower an FX graph into Inductor IR and track compilation state."""
 
     graph_outputs: list[ir.IRNode]
+    no_fuse_with_reduction: OrderedSet[str]
+    pending_shared_read_cats: dict[Node, PendingSharedReadCat]
 
     def __init__(
         self,
@@ -566,8 +568,6 @@ class GraphLowering(torch.fx.Interpreter):
         # kernels.
         self.unaligned_buffers: OrderedSet[str] = OrderedSet()
         self.no_fuse_buffer_names: OrderedSet[str] = OrderedSet()
-        self.no_fuse_with_reduction: OrderedSet[str] = OrderedSet()
-        self.pending_shared_read_cats: dict[Node, PendingSharedReadCat] = {}
 
         # Layout constraints for Triton template buffers.
         # Maps buffer name -> expected FixedLayout (computed speculatively without freezing)
@@ -1944,12 +1944,10 @@ class GraphLowering(torch.fx.Interpreter):
                 result = super().run_node(n)
 
             # The cast may fall back; never keep a deferred cat record after consumption.
-            if (
-                self.pending_shared_read_cats
-                and isinstance(result, TensorBox)
-                and is_ppu_sm89(result.get_device())
-            ):
-                self.pending_shared_read_cats.pop(n, None)
+            if isinstance(result, TensorBox):
+                if is_ppu_sm89(result.get_device()):
+                    if getattr(self, "pending_shared_read_cats", None):
+                        self.pending_shared_read_cats.pop(n, None)
 
             # require the same stride order for dense outputs,
             # 1. user-land view() will not throw because inductor
@@ -2133,16 +2131,13 @@ class GraphLowering(torch.fx.Interpreter):
                 result.mark_reuse(len(n.users))
 
             pending_shared_read_cat = False
-            if (
-                self.pending_shared_read_cats
-                and len(n.users) == 1
-                and isinstance(result, TensorBox)
-                and is_ppu_sm89(result.get_device())
-            ):
-                pending_cat = self.pending_shared_read_cats.get(next(iter(n.users)))
-                pending_shared_read_cat = (
-                    pending_cat is not None and pending_cat.result is result
-                )
+            if len(n.users) == 1 and isinstance(result, TensorBox):
+                if is_ppu_sm89(result.get_device()):
+                    if getattr(self, "pending_shared_read_cats", None):
+                        pending_cat = self.pending_shared_read_cats.get(next(iter(n.users)))
+                        pending_shared_read_cat = (
+                            pending_cat is not None and pending_cat.result is result
+                        )
 
             # Materialize when an IRNode accumulates too many reads.
             # A pending shared-read cat is only a short-lived placeholder whose producers

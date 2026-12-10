@@ -1,5 +1,6 @@
 # Owner(s): ["module: inductor"]
 import ast
+import builtins
 import inspect
 import textwrap
 from contextlib import contextmanager
@@ -37,6 +38,9 @@ class SharedReadCatTests(TestCase):
         super().setUp()
         if not HAS_GPU_AND_TRITON or not is_ppu_sm89(torch.device(DEVICE)):
             self.skipTest("Shared-read cat optimization requires PPU SM89")
+        from torch._inductor import ppu_shared_read_cat
+
+        self.shared_read_cat = ppu_shared_read_cat
 
     def compile_cat(self, fn, args, *, force_pointwise=False, dynamic=False):
         torch._dynamo.reset()
@@ -46,6 +50,45 @@ class SharedReadCatTests(TestCase):
                 torch.compile(fn, fullgraph=True, dynamic=dynamic), *args
             )
         return result, "\n".join(code), metrics.generated_kernel_count
+
+    @requires_gpu_and_triton
+    def test_lazy_state_lifecycle(self):
+        from torch._inductor.graph import GraphLowering
+
+        original_init = GraphLowering.__init__
+        for admitted in (False, True):
+            for cast in (False, True):
+                with self.subTest(admitted=admitted, cast=cast):
+                    graphs = []
+
+                    def record_init(graph, *args, **kwargs):
+                        original_init(graph, *args, **kwargs)
+                        self.assertFalse(hasattr(graph, "pending_shared_read_cats"))
+                        self.assertFalse(hasattr(graph, "no_fuse_with_reduction"))
+                        graphs.append(graph)
+
+                    def fn(x):
+                        result = torch.cat((x + 1, x * 2), -1)
+                        return result.bfloat16() if cast else result
+
+                    x = T(17, 33)
+                    with (
+                        patch.object(GraphLowering, "__init__", record_init),
+                        config.patch(max_fusion_size=64 if admitted else 1),
+                    ):
+                        actual, _, _ = self.compile_cat(fn, (x,))
+                    self.assertEqual(actual, fn(x))
+                    self.assertTrue(graphs)
+                    self.assertEqual(
+                        any(hasattr(graph, "no_fuse_with_reduction") for graph in graphs),
+                        admitted,
+                    )
+                    self.assertEqual(
+                        any(hasattr(graph, "pending_shared_read_cats") for graph in graphs),
+                        admitted and cast,
+                    )
+                    for graph in graphs:
+                        self.assertFalse(getattr(graph, "pending_shared_read_cats", None))
 
     @requires_gpu_and_triton
     def test_tuple_cat_inputs(self):
@@ -64,7 +107,7 @@ class SharedReadCatTests(TestCase):
                     result = torch.cat((x + 1, x * 2), 0)
                     return result.bfloat16() if cast else result
 
-                original = lowering._cat_inputs_share_read
+                original = self.shared_read_cat._cat_inputs_share_read
                 decisions = []
 
                 def record(inputs):
@@ -74,10 +117,10 @@ class SharedReadCatTests(TestCase):
 
                 admitted = not torch.__version__.startswith("2.11.")
                 with config.patch(post_grad_custom_post_pass=tuple_inputs):
-                    with patch.object(lowering, "_cat_inputs_share_read", record):
+                    with patch.object(self.shared_read_cat, "_cat_inputs_share_read", record):
                         actual, code, kernels = self.compile_cat(fn, (x,))
                     with patch.object(
-                        lowering, "_cat_inputs_share_read", return_value=False
+                        self.shared_read_cat, "_cat_inputs_share_read", return_value=False
                     ):
                         expected, _, _ = self.compile_cat(fn, (x,))
                 self.assertTrue(rewritten)
@@ -107,7 +150,7 @@ class SharedReadCatTests(TestCase):
                             result = torch.cat((a, b), 0)
                             return result.bfloat16() if cast else result
 
-                        original = lowering._cat_inputs_share_read
+                        original = self.shared_read_cat._cat_inputs_share_read
                         decisions = []
 
                         def record(inputs):
@@ -117,12 +160,12 @@ class SharedReadCatTests(TestCase):
 
                         admitted = limit is None or limit >= io_count
                         with config.patch(max_fusion_unique_io_buffers=limit):
-                            with patch.object(lowering, "_cat_inputs_share_read", record):
+                            with patch.object(self.shared_read_cat, "_cat_inputs_share_read", record):
                                 actual, code, kernels = self.compile_cat(
                                     fn, (x, y, z, scalar)
                                 )
                             with patch.object(
-                                lowering, "_cat_inputs_share_read", return_value=False
+                                self.shared_read_cat, "_cat_inputs_share_read", return_value=False
                             ):
                                 expected, _, _ = self.compile_cat(
                                     fn, (x, y, z, scalar)
@@ -162,13 +205,14 @@ class SharedReadCatTests(TestCase):
                         super().__setitem__(key, value)
                         self.peak = max(self.peak, len(self))
 
-                original_init = GraphLowering.__init__
+                original_setattr = GraphLowering.__setattr__
 
-                def record_init(graph, *args, **kwargs):
-                    original_init(graph, *args, **kwargs)
-                    records = PendingRecords()
-                    graph.pending_shared_read_cats = records
-                    mappings.append(records)
+                def record_state(graph, name, value):
+                    if name == "pending_shared_read_cats":
+                        self.assertEqual(value, {})
+                        value = PendingRecords()
+                        mappings.append(value)
+                    original_setattr(graph, name, value)
 
                 def postpone_casts(graph):
                     cats = [
@@ -194,10 +238,10 @@ class SharedReadCatTests(TestCase):
 
                 x = T(32)
                 with config.patch(post_grad_custom_post_pass=postpone_casts):
-                    with patch.object(GraphLowering, "__init__", record_init):
+                    with patch.object(GraphLowering, "__setattr__", record_state):
                         actual, code, _ = self.compile_cat(fn, (x,))
                     with patch.object(
-                        lowering, "_cat_inputs_share_read", return_value=False
+                        self.shared_read_cat, "_cat_inputs_share_read", return_value=False
                     ):
                         expected, _, _ = self.compile_cat(fn, (x,))
                 for a, b in zip(actual, expected):
@@ -226,7 +270,7 @@ class SharedReadCatTests(TestCase):
 
                         with config.patch(comprehensive_padding=True, pad_outputs=False):
                             actual, code, kernels = self.compile_cat(fn, (x,))
-                            with patch.object(lowering, "_cat_inputs_share_read", return_value=False):
+                            with patch.object(self.shared_read_cat, "_cat_inputs_share_read", return_value=False):
                                 expected, _, _ = self.compile_cat(fn, (x,))
                         self.assert_same_bits(actual, expected)
                         self.assertEqual(actual.stride(), fn(x).stride())
@@ -249,7 +293,7 @@ class SharedReadCatTests(TestCase):
 
                         with config.patch(emulate_precision_casts=emulate):
                             actual, code, kernels = self.compile_cat(fn, (x,))
-                            with patch.object(lowering, "_cat_inputs_share_read", return_value=False):
+                            with patch.object(self.shared_read_cat, "_cat_inputs_share_read", return_value=False):
                                 expected, _, _ = self.compile_cat(fn, (x,))
                         self.assert_same_bits(actual, expected)
                         if emulate and source == torch.float64 and target == torch.float16:
@@ -265,7 +309,7 @@ class SharedReadCatTests(TestCase):
 
         with config.patch(emulate_precision_casts=True):
             actual, _, _ = self.compile_cat(fn, (x,))
-            with patch.object(lowering, "_cat_inputs_share_read", return_value=False):
+            with patch.object(self.shared_read_cat, "_cat_inputs_share_read", return_value=False):
                 expected, _, _ = self.compile_cat(fn, (x,))
         self.assert_same_bits(actual, expected)
         self.assertEqual(actual[:16], torch.full_like(actual[:16], 1 + 2**-10))
@@ -277,9 +321,9 @@ class SharedReadCatTests(TestCase):
         graph.output(node)
         with (
             lowering.V.set_current_node(node),
-            patch.object(lowering, "is_triton", return_value=True),
+            patch.object(self.shared_read_cat, "is_triton", return_value=True),
         ):
-            self.assertFalse(lowering._cat_inputs_share_read([object(), object()]))
+            self.assertFalse(self.shared_read_cat._cat_inputs_share_read([object(), object()]))
 
     @requires_gpu_and_triton
     def test_ambiguous_channels_last(self):
@@ -303,7 +347,7 @@ class SharedReadCatTests(TestCase):
                         result = torch.cat((x + 1, x * 2), 1)
                         return result.to(torch.bfloat16) if cast else result
 
-                    original = lowering._cat_inputs_share_read
+                    original = self.shared_read_cat._cat_inputs_share_read
                     decisions = []
 
                     def record(inputs):
@@ -311,14 +355,14 @@ class SharedReadCatTests(TestCase):
                         decisions.append(decision)
                         return decision
 
-                    with patch.object(lowering, "_cat_inputs_share_read", record):
+                    with patch.object(self.shared_read_cat, "_cat_inputs_share_read", record):
                         actual, code, kernels = self.compile_cat(fn, (x,))
                     self.assertTrue(decisions)
                     self.assertEqual(decisions, [admitted] * len(decisions))
                     self.assertEqual(actual.stride(), fn(x).stride())
                     self.assertEqual(kernels, 1)
                     self.assertEqual(code.count("tl.store("), 2 if admitted else 1)
-                    with patch.object(lowering, "_cat_inputs_share_read", return_value=False):
+                    with patch.object(self.shared_read_cat, "_cat_inputs_share_read", return_value=False):
                         expected, _, _ = self.compile_cat(fn, (x,))
                     self.assert_same_bits(actual, expected)
 
@@ -342,7 +386,7 @@ class SharedReadCatTests(TestCase):
                         return torch.cat((x + y, x * y), 0).to(torch.bfloat16)
                     return torch.cat((x + 1, x * 2), 0).to(torch.bfloat16)
 
-                original = lowering._cat_inputs_share_read
+                original = self.shared_read_cat._cat_inputs_share_read
                 decisions = []
 
                 def record(inputs):
@@ -351,13 +395,13 @@ class SharedReadCatTests(TestCase):
                     return decision
 
                 with config.patch(score_fusion_memory_threshold=threshold):
-                    with patch.object(lowering, "_cat_inputs_share_read", record):
+                    with patch.object(self.shared_read_cat, "_cat_inputs_share_read", record):
                         actual, code, kernels = self.compile_cat(fn, (x, y))
                     self.assertTrue(decisions)
                     self.assertEqual(decisions, [admitted] * len(decisions))
                     self.assertEqual(kernels, 1)
                     self.assertEqual(code.count("tl.store("), 2 if admitted else 1)
-                    with patch.object(lowering, "_cat_inputs_share_read", return_value=False):
+                    with patch.object(self.shared_read_cat, "_cat_inputs_share_read", return_value=False):
                         expected, _, _ = self.compile_cat(fn, (x, y))
                     self.assert_same_bits(actual, expected)
 
@@ -471,7 +515,7 @@ class SharedReadCatTests(TestCase):
                 True,
             ),
         ]
-        original = lowering._cat_inputs_share_read
+        original = self.shared_read_cat._cat_inputs_share_read
         for name, fn, args, dynamic in cases:
             with self.subTest(name=name):
                 decisions = []
@@ -481,7 +525,7 @@ class SharedReadCatTests(TestCase):
                     decisions.append(decision)
                     return decision
 
-                with patch.object(lowering, "_cat_inputs_share_read", record):
+                with patch.object(self.shared_read_cat, "_cat_inputs_share_read", record):
                     result, _, _ = self.compile_cat(fn, args, dynamic=dynamic)
                 self.assertFalse(any(decisions), decisions)
                 self.assertEqual(result, fn(*args))
@@ -505,7 +549,7 @@ class SharedReadCatTests(TestCase):
                 torch._dynamo.reset()
                 decisions = []
                 graphs = []
-                original = lowering._cat_inputs_share_read
+                original = self.shared_read_cat._cat_inputs_share_read
 
                 def fn(x):
                     s = x.sigmoid()
@@ -518,7 +562,7 @@ class SharedReadCatTests(TestCase):
                     return decision
 
                 def backend(gm, inputs):
-                    with patch.object(lowering, "_cat_inputs_share_read", record):
+                    with patch.object(self.shared_read_cat, "_cat_inputs_share_read", record):
                         from torch._inductor.graph import GraphLowering
 
                         with patch.object(GraphLowering, "save_output_code", graphs.append):
@@ -552,7 +596,7 @@ class SharedReadCatTests(TestCase):
                         dtype=source,
                     )
                     actual, code, kernels = self.compile_cat(fn, (x, target))
-                    with patch.object(lowering, "_cat_inputs_share_read", return_value=False):
+                    with patch.object(self.shared_read_cat, "_cat_inputs_share_read", return_value=False):
                         expected, _, _ = self.compile_cat(fn, (x, target))
                     self.assert_same_bits(actual, expected)
                     self.assertEqual(kernels, 1)
@@ -562,7 +606,7 @@ class SharedReadCatTests(TestCase):
             x = torch.arange(65536, device=DEVICE, dtype=torch.int32).to(torch.int16)
             x = x.view(source).reshape(64, 1024)
             actual, _, _ = self.compile_cat(fn, (x, torch.bfloat16))
-            with patch.object(lowering, "_cat_inputs_share_read", return_value=False):
+            with patch.object(self.shared_read_cat, "_cat_inputs_share_read", return_value=False):
                 expected, _, _ = self.compile_cat(fn, (x, torch.bfloat16))
             self.assert_same_bits(actual, expected)
 
@@ -574,7 +618,7 @@ class SharedReadCatTests(TestCase):
 
         x = T(17, 33, dtype=torch.float16)
         actual, code, kernels = self.compile_cat(fn, (x,))
-        with patch.object(lowering, "_cat_inputs_share_read", return_value=False):
+        with patch.object(self.shared_read_cat, "_cat_inputs_share_read", return_value=False):
             expected, _, _ = self.compile_cat(fn, (x,))
         self.assert_same_bits(actual, expected)
         self.assertEqual(kernels, 1)
@@ -592,7 +636,7 @@ class SharedReadCatTests(TestCase):
         args = (T(17, 33), T(17, 66))
         with config.patch(realize_opcount_threshold=15):
             actual, code, kernels = self.compile_cat(fn, args)
-            with patch.object(lowering, "_cat_inputs_share_read", return_value=False):
+            with patch.object(self.shared_read_cat, "_cat_inputs_share_read", return_value=False):
                 expected, _, _ = self.compile_cat(fn, args)
         self.assert_same_bits(actual, expected)
         self.assertEqual(kernels, 1)
@@ -609,7 +653,7 @@ class SharedReadCatTests(TestCase):
                 with self.subTest(dynamic=dynamic, shape=shape):
                     x = T(*shape)
                     actual, code, kernels = self.compile_cat(fn, (x,), dynamic=dynamic)
-                    with patch.object(lowering, "_cat_inputs_share_read", return_value=False):
+                    with patch.object(self.shared_read_cat, "_cat_inputs_share_read", return_value=False):
                         expected, _, _ = self.compile_cat(fn, (x,), dynamic=dynamic)
                     for a, b in zip(actual, expected):
                         self.assert_same_bits(a, b)
@@ -690,14 +734,44 @@ def ppu_version(value):
         yield
 
 
+@contextmanager
+def forbid_shared_read_cat_import():
+    original_import = builtins.__import__
+
+    def checked_import(name, *args, **kwargs):
+        if name.rsplit(".", 1)[-1] == "ppu_shared_read_cat":
+            raise AssertionError("PPU shared-read cat implementation must not be imported")
+        return original_import(name, *args, **kwargs)
+
+    with patch.object(builtins, "__import__", checked_import):
+        yield
+
+
 class SharedReadCatAdmissionTests(TestCase):
-    @parametrize("target", ["graph", "cast"])
+    def test_lazy_state_initialization(self):
+        from torch._inductor.graph import GraphLowering
+
+        gm = torch.fx.symbolic_trace(lambda x: x + 1)
+        with forbid_shared_read_cat_import():
+            graph = GraphLowering(gm)
+        self.assertFalse(hasattr(graph, "pending_shared_read_cats"))
+        self.assertFalse(hasattr(graph, "no_fuse_with_reduction"))
+        for name in (
+            "PendingSharedReadCat", "_cat_terminal_cast",
+            "_cat_inputs_share_read", "_create_shared_read_cat",
+        ):
+            self.assertFalse(hasattr(lowering, name))
+
+    @parametrize("target", ["graph", "cast", "cat", "scheduler"])
     def test_pending_operations_have_outer_gate(self, target):
         from torch._inductor.graph import GraphLowering
+        from torch._inductor.scheduler import Scheduler
 
         function = {
             "graph": GraphLowering.run_node,
             "cast": lowering._convert_element_type,
+            "cat": lowering.cat,
+            "scheduler": Scheduler._can_fuse,
         }[target]
         tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
         parents = {
@@ -709,14 +783,14 @@ class SharedReadCatAdmissionTests(TestCase):
         def has_outer_gate(node):
             while node in parents:
                 parent = parents[node]
-                if isinstance(parent, ast.If) and node in parent.body:
-                    for call in ast.walk(parent.test):
-                        if not isinstance(call, ast.Call) or not isinstance(
-                            call.func, ast.Name
-                        ):
-                            continue
-                        if call.func.id == "is_ppu_sm89":
-                            return True
+                if (
+                    isinstance(parent, ast.If)
+                    and node in parent.body
+                    and isinstance(parent.test, ast.Call)
+                    and isinstance(parent.test.func, ast.Name)
+                    and parent.test.func.id == "is_ppu_sm89"
+                ):
+                    return True
                 node = parent
             return False
 
@@ -737,7 +811,20 @@ class SharedReadCatAdmissionTests(TestCase):
             ) or (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name)
-                and node.func.id == "_create_shared_read_cat"
+                and node.func.id in ("try_pushdown_terminal_cast", "try_shared_read_cat")
+            ) or (
+                isinstance(node, ast.ImportFrom)
+                and node.module == "ppu_shared_read_cat"
+            ) or (
+                isinstance(node, ast.Attribute)
+                and node.attr in ("pending_shared_read_cats", "no_fuse_with_reduction")
+            ) or (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "getattr"
+                and len(node.args) > 1
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value in ("pending_shared_read_cats", "no_fuse_with_reduction")
             )
         ]
         self.assertTrue(operations)
@@ -745,7 +832,7 @@ class SharedReadCatAdmissionTests(TestCase):
             with self.subTest(operation=ast.unparse(node)):
                 self.assertTrue(has_outer_gate(node))
 
-    @parametrize("target", ["graph", "cast", "scheduler"])
+    @parametrize("target", ["graph", "cast", "cat", "scheduler"])
     def test_optimization_gates_use_sm89(self, target):
         from torch._inductor.graph import GraphLowering
         from torch._inductor.scheduler import Scheduler
@@ -754,9 +841,19 @@ class SharedReadCatAdmissionTests(TestCase):
             "graph": GraphLowering.run_node,
             "cast": lowering._convert_element_type,
             "scheduler": Scheduler._can_fuse,
+            "cat": lowering.cat,
         }[target]
         tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
         calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+        parents = {
+            child: parent
+            for parent in ast.walk(tree)
+            for child in ast.iter_child_nodes(parent)
+        }
+        for call in calls:
+            if isinstance(call.func, ast.Name) and call.func.id == "is_ppu_sm89":
+                self.assertIsInstance(parents[call], ast.If)
+                self.assertIs(parents[call].test, call)
         self.assertTrue(
             any(isinstance(call.func, ast.Name) and call.func.id == "is_ppu_sm89"
                 for call in calls)
@@ -783,20 +880,27 @@ class SharedReadCatAdmissionTests(TestCase):
         ("test-ppu", "cpu", (8, 9), False),
         ("test-ppu", None, (8, 9), False),
     ])
-    def test_graph_cleanup_gate(self, ppu, device, capability, enabled):
+    @parametrize("with_state", [False, True])
+    def test_graph_cleanup_gate(self, ppu, device, capability, enabled, with_state):
         from torch._inductor.graph import GraphLowering
 
         tree = ast.parse(textwrap.dedent(inspect.getsource(GraphLowering.run_node)))
         cleanup = next(
             node for node in ast.walk(tree)
-            if isinstance(node, ast.If) and any(
-                isinstance(statement, ast.Expr)
-                and isinstance(statement.value, ast.Call)
-                and isinstance(statement.value.func, ast.Attribute)
-                and statement.value.func.attr == "pop"
-                and isinstance(statement.value.func.value, ast.Attribute)
-                and statement.value.func.value.attr == "pending_shared_read_cats"
-                for statement in node.body
+            if (
+                isinstance(node, ast.If)
+                and isinstance(node.test, ast.Call)
+                and isinstance(node.test.func, ast.Name)
+                and node.test.func.id == "isinstance"
+                and ast.unparse(node.test) == "isinstance(result, TensorBox)"
+                and any(
+                    isinstance(statement, ast.Call)
+                    and isinstance(statement.func, ast.Attribute)
+                    and statement.func.attr == "pop"
+                    and isinstance(statement.func.value, ast.Attribute)
+                    and statement.func.value.attr == "pending_shared_read_cats"
+                    for statement in ast.walk(node)
+                )
             )
         )
         device = torch.device(device) if device is not None else None
@@ -811,8 +915,12 @@ class SharedReadCatAdmissionTests(TestCase):
         node = object()
         record = object()
         records = {node: record}
+        graph = (
+            SimpleNamespace(pending_shared_read_cats=records)
+            if with_state else SimpleNamespace()
+        )
         namespace = {
-            "self": SimpleNamespace(pending_shared_read_cats=records),
+            "self": graph,
             "n": node,
             "result": result,
             "TensorBox": lowering.TensorBox,
@@ -824,7 +932,9 @@ class SharedReadCatAdmissionTests(TestCase):
         ) as query:
             exec(compile(ast.Module(body=[cleanup], type_ignores=[]),
                          "<graph pending cleanup>", "exec"), namespace)
-        self.assertEqual(records, {} if enabled else {node: record})
+        self.assertEqual(records, {} if enabled and with_state else {node: record})
+        if not with_state:
+            self.assertFalse(hasattr(graph, "pending_shared_read_cats"))
         if ppu == "test-ppu" and device is not None and device.type == "cuda":
             query.assert_called_once_with(device)
         else:
@@ -899,14 +1009,38 @@ class SharedReadCatAdmissionTests(TestCase):
             config.patch(cpu_backend=backend, force_pointwise_cat=False),
             lowering.V.set_graph_handler(graph),
             patch.object(lowering.ir.ConcatKernel, "create", return_value=storage) as create,
-            patch.object(lowering, "_cat_inputs_share_read") as admission,
+            forbid_shared_read_cat_import(),
             patch.object(torch.cuda, "get_device_capability") as query,
         ):
             result = lowering.cat(inputs)
         self.assertIs(result.data, storage)
         create.assert_called_once_with(inputs, 0)
-        admission.assert_not_called()
+        self.assertNotIn("pending_shared_read_cats", vars(graph))
+        self.assertNotIn("no_fuse_with_reduction", vars(graph))
         query.assert_not_called()
+
+    def test_sm89_cast_without_pending_state(self):
+        x = lowering.TensorBox.create(
+            lowering.ir.InputBuffer(
+                name="input",
+                layout=lowering.ir.FixedLayout(
+                    torch.device("cuda:1"), torch.float32, [32], [1]
+                ),
+            )
+        )
+        graph = SimpleNamespace()
+        with (
+            ppu_version("test-ppu"),
+            patch.object(torch.cuda, "get_device_capability", return_value=(8, 9)) as query,
+            lowering.V.set_graph_handler(graph),
+            patch.object(lowering, "to_dtype", return_value=x) as convert,
+            forbid_shared_read_cat_import(),
+        ):
+            result = lowering._convert_element_type(x, torch.bfloat16)
+        self.assertIs(result, x)
+        convert.assert_called_once_with(x, torch.bfloat16, copy=True, use_compute_types=True)
+        query.assert_called_once_with(x.get_device())
+        self.assertEqual(vars(graph), {})
 
     @parametrize("ppu,capability", [
         ("missing", (8, 9)), (None, (8, 9)), (False, (8, 9)),
@@ -933,12 +1067,14 @@ class SharedReadCatAdmissionTests(TestCase):
             ) as query,
             lowering.V.set_graph_handler(graph),
             patch.object(lowering, "to_dtype", return_value=x) as convert,
-            patch.object(lowering, "_create_shared_read_cat") as create,
+            forbid_shared_read_cat_import(),
         ):
             result = lowering._convert_element_type(x, torch.bfloat16)
         self.assertIs(result, convert.return_value)
         pending.pop.assert_not_called()
-        create.assert_not_called()
+        self.assertFalse(hasattr(graph, "no_fuse_with_reduction"))
+        if not with_state:
+            self.assertFalse(hasattr(graph, "pending_shared_read_cats"))
         if ppu == "test-ppu":
             query.assert_called_once_with(x.get_device())
         else:
@@ -950,7 +1086,8 @@ class SharedReadCatAdmissionTests(TestCase):
         ("test-ppu", (8, 6), False), ("test-ppu", (8, 9), True),
         ("test-ppu", (9, 0), False), ("test-ppu", (10, 0), False),
     ])
-    def test_scheduler_gate(self, ppu, capability, enabled):
+    @parametrize("with_state", [False, True])
+    def test_scheduler_gate(self, ppu, capability, enabled, with_state):
         from torch._inductor.scheduler import BaseSchedulerNode, Scheduler
         from torch.utils._ordered_set import OrderedSet
 
@@ -964,7 +1101,7 @@ class SharedReadCatAdmissionTests(TestCase):
         scheduler._has_multi_stream_nodes.side_effect = RuntimeError("baseline reached")
         graph = (
             SimpleNamespace(no_fuse_with_reduction=OrderedSet(["cat_buffer"]))
-            if enabled else SimpleNamespace()
+            if with_state else SimpleNamespace()
         )
         with (
             ppu_version(ppu),
@@ -973,7 +1110,7 @@ class SharedReadCatAdmissionTests(TestCase):
             ) as query,
             lowering.V.set_graph_handler(graph),
         ):
-            if enabled:
+            if enabled and with_state:
                 self.assertFalse(Scheduler._can_fuse(scheduler, *nodes))
                 scheduler._has_multi_stream_nodes.assert_not_called()
             else:
@@ -993,34 +1130,17 @@ class SharedReadCatIsolationTests(TestCase):
         ("test-ppu", (9, 0)), ("test-ppu", (10, 0)),
     ])
     def test_disabled_backend(self, device, ppu, capability):
+        from torch._inductor import graph as graph_module, scheduler as scheduler_module
         from torch._inductor.graph import GraphLowering
 
         graphs = []
         original_init = GraphLowering.__init__
         original_gate = lowering.is_ppu_sm89
 
-        class PendingRecords(dict):
-            def __init__(self):
-                super().__init__()
-                self.lookups = 0
-                self.pops = 0
-                self.insertions = 0
-
-            def get(self, *args):
-                self.lookups += 1
-                return super().get(*args)
-
-            def pop(self, *args):
-                self.pops += 1
-                return super().pop(*args)
-
-            def __setitem__(self, key, value):
-                self.insertions += 1
-                return super().__setitem__(key, value)
-
         def record_init(graph, *args, **kwargs):
             original_init(graph, *args, **kwargs)
-            graph.pending_shared_read_cats = PendingRecords()
+            self.assertFalse(hasattr(graph, "pending_shared_read_cats"))
+            self.assertFalse(hasattr(graph, "no_fuse_with_reduction"))
             graphs.append(graph)
 
         def device_gate(device):
@@ -1043,16 +1163,15 @@ class SharedReadCatIsolationTests(TestCase):
                     config.patch(realize_opcount_threshold=15),
                     patch.object(GraphLowering, "__init__", record_init),
                     patch.object(lowering, "is_ppu_sm89", device_gate),
-                    patch.object(lowering, "_create_shared_read_cat") as create,
-                    patch.object(lowering, "_cat_inputs_share_read") as admission,
+                    patch.object(graph_module, "is_ppu_sm89", device_gate),
+                    patch.object(scheduler_module, "is_ppu_sm89", device_gate),
+                    forbid_shared_read_cat_import(),
                 ):
                     actual, code, kernels = SharedReadCatTests.compile_cat(self, fn, (x,))
-                    with patch.object(lowering, "_cat_inputs_share_read", return_value=False):
+                    with patch.object(lowering, "is_ppu_sm89", return_value=False):
                         expected, base_code, base_kernels = SharedReadCatTests.compile_cat(
                             self, fn, (x,)
                         )
-                create.assert_not_called()
-                admission.assert_not_called()
                 for a, b in zip(actual, expected):
                     SharedReadCatTests.assert_same_bits(self, a, b)
                 self.assertEqual(kernels, base_kernels)
@@ -1060,12 +1179,8 @@ class SharedReadCatIsolationTests(TestCase):
                 self.assertEqual(code.count("tl.store("), base_code.count("tl.store("))
         self.assertTrue(graphs)
         for graph in graphs:
-            self.assertFalse(graph.no_fuse_with_reduction)
-            records = graph.pending_shared_read_cats
-            self.assertFalse(records)
-            self.assertEqual(records.insertions, 0)
-            self.assertEqual(records.pops, 0)
-            self.assertEqual(records.lookups, 0)
+            self.assertFalse(hasattr(graph, "no_fuse_with_reduction"))
+            self.assertFalse(hasattr(graph, "pending_shared_read_cats"))
 
 
 instantiate_parametrized_tests(SharedReadCatAdmissionTests)
