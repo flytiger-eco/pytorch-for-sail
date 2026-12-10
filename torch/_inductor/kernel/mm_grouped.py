@@ -54,7 +54,6 @@ _NV_CONFIGS = [
             "BLOCK_N": block_size_n,
             "BLOCK_K": block_size_k,
             "NUM_CONSUMER_GROUPS": 1,
-            "CTAS_PER_SM": 1,
         },
         num_stages=num_stages,
         num_warps=num_warps,
@@ -243,17 +242,17 @@ def can_use_triton_kernel(
     bias: TensorBox | None,
     scale_result: TensorBox | None,
 ) -> bool:
-    if not (
-        torch.cuda.is_available()
-        and (
-            torch.cuda.get_device_capability(mat_a.get_device()) >= (9, 0)
-            or (
-                getattr(torch.version, "ppu", None)
-                and torch.cuda.get_device_capability(mat_a.get_device()) >= (8, 0)
-            )
+    if getattr(torch.version, "ppu", None):
+        supported_device = (
+            torch.cuda.is_available()
+            and torch.cuda.get_device_capability(mat_a.get_device()) >= (8, 0)
         )
-        and not torch.version.hip
-    ):
+    else:
+        supported_device = (
+            torch.cuda.is_available()
+            and torch.cuda.get_device_capability() >= (9, 0)
+        )
+    if not (supported_device and not torch.version.hip):
         return False
     if not has_triton():
         return False
@@ -410,8 +409,12 @@ def _tuned_grouped_mm_common(
         use_tma_load = (
             triton_has_make_tensor_descriptor
             or triton_has_experimental_make_tensor_descriptor
-        ) and torch.cuda.get_device_capability(mat_a.get_device()) >= (9, 0)
+        )
+        is_ppu = bool(getattr(torch.version, "ppu", None))
+        if is_ppu and use_tma_load:
+            use_tma_load = torch.cuda.get_device_capability(mat_a.get_device()) >= (9, 0)
         kwargs = {
+            "IS_PPU": is_ppu,
             "SCALED": scaled,
             "A_IS_2D": a_is_2d,
             "B_IS_2D": b_is_2d,
@@ -431,12 +434,8 @@ def _tuned_grouped_mm_common(
             kwargs,
         ):
             cfg_kwargs = dict(config.kwargs)
-            # In 2D x 2D, offsets determine each group's K, not the total K.
-            cfg_kwargs["EVEN_K"] = (
-                not (a_is_2d and b_is_2d)
-                and not has_free_symbols((k,))
-                and k % cfg_kwargs["BLOCK_K"] == 0
-            )
+            if is_ppu:
+                cfg_kwargs.setdefault("CTAS_PER_SM", 1)
             kernel_template.maybe_append_choice(
                 choices,
                 input_nodes=input_nodes,

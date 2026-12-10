@@ -837,67 +837,6 @@ class TestMatmulCuda(InductorTestCase):
             C = f(A, B.transpose(-2, -1), offs=offs)
             self.assertEqual(C, C_ref)
 
-    @onlyCUDA
-    @skipIfRocm
-    @unittest.skipIf(
-        not (getattr(torch.version, "ppu", None) and SM80OrLater),
-        "Requires PPU SM80 or later",
-    )
-    @parametrize("ctas_per_sm", [1, 2, 4])
-    @parametrize("k_stride", [1, 2])
-    @parametrize("empty_groups", [False, True])
-    @dtypes(torch.bfloat16)
-    def test_grouped_gemm_compiled_ragged_k(
-        self, device, dtype, ctas_per_sm, k_stride, empty_groups
-    ):
-        from unittest.mock import patch
-
-        from torch._inductor.kernel.mm_grouped import Config
-        from torch._inductor.utils import run_and_get_code
-
-        m, n, k = 17, 65, 128
-        a = torch.randn(k * k_stride, 24, device=device, dtype=dtype).t()[:m, ::k_stride]
-        b = torch.randn(k * k_stride, 72, device=device, dtype=dtype)[::k_stride, :n]
-        ends = [0, 48, 48, 128] if empty_groups else [48, 128]
-        offs = torch.tensor(ends, device=device, dtype=torch.int32)
-        a_ref, b_ref = a.cpu().double(), b.cpu().double()
-        ref = []
-        start = 0
-        for end in ends:
-            ref.append(a_ref[:, start:end] @ b_ref[start:end, :])
-            start = end
-        expected = torch.stack(ref).to(device=device, dtype=dtype)
-        configs = [
-            Config(
-                {
-                    "BLOCK_M": 16,
-                    "BLOCK_N": 64,
-                    "BLOCK_K": 32,
-                    "NUM_CONSUMER_GROUPS": 1,
-                    "CTAS_PER_SM": ctas_per_sm,
-                },
-                num_stages=3,
-                num_warps=4,
-            )
-        ]
-        compiled = torch.compile(
-            F.grouped_mm,
-            fullgraph=True,
-            options={
-                "max_autotune_gemm": True,
-                "max_autotune_gemm_backends": "TRITON",
-                "triton.cudagraphs": False,
-            },
-        )
-        torch._dynamo.reset()
-        with patch(
-            "torch._inductor.kernel.mm_grouped.grouped_mm_configs",
-            return_value=configs,
-        ):
-            actual, code = run_and_get_code(compiled, a, b, offs=offs)
-        self.assertEqual(actual, expected, atol=0.125, rtol=0.01)
-        self.assertIn("triton_tem_fused", "\n".join(code))
-
     @skipCUDAIfNotRocm
     # Fails with triton 3.7
     def test_grouped_gemm_rocm_ck_flag(self):

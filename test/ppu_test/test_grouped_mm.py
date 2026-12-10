@@ -1,0 +1,433 @@
+import ast
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import torch
+import torch.nn.functional as F
+from torch._inductor.test_case import TestCase as InductorTestCase
+from torch.testing._internal.common_device_type import (
+    dtypes,
+    instantiate_device_type_tests,
+    onlyCUDA,
+)
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+    TEST_CUDA,
+    TestCase,
+)
+from torch.utils._triton import has_triton
+
+
+# Group lengths recovered from the rank-0 M890 TorchTitan profiler traces.
+_TRACE_CASES = {
+    "deepseek": (
+        2048,
+        1408,
+        (2714, 3588, 3893, 3442, 2750, 2522, 2859, 2660),
+        (3971, 1496, 4421, 3724, 3151, 2060, 3779, 2231),
+    ),
+    "qwen3": (
+        2048,
+        768,
+        (
+            497, 342, 349, 630, 573, 454, 586, 455, 336, 410, 472, 312,
+            409, 413, 350, 569, 560, 668, 548, 524, 839, 456, 407, 352,
+            479, 680, 446, 505, 513, 445, 269, 598, 666, 280, 478, 494,
+            698, 426, 536, 463, 505, 364, 425, 540, 281, 464, 235, 439,
+            704, 301, 684, 647, 678, 500, 358, 624, 1020, 474, 430, 530,
+            529, 489, 521, 473, 597, 598, 349, 360, 448, 741, 901, 514,
+            402, 422, 357, 475, 577, 510, 367, 383, 702, 308, 320, 505,
+            483, 529, 480, 476, 766, 756, 428, 729, 560, 509, 432, 175,
+            567, 540, 877, 463, 379, 432, 381, 647, 425, 370, 448, 520,
+            518, 548, 1390, 516, 621, 474, 533, 643, 823, 1142, 437,
+            617, 486, 414, 336, 548, 225, 391, 571, 393,
+        ),
+        (
+            7925, 0, 16, 0, 0, 0, 40, 942, 0, 0, 131, 0, 101, 838, 0,
+            8016, 41, 0, 33, 0, 21, 0, 0, 25, 0, 32, 0, 54, 0, 0, 5,
+            0, 3, 191, 53, 0, 96, 10, 2, 0, 0, 525, 0, 10, 2, 0, 1,
+            5000, 20, 513, 94, 0, 49, 677, 0, 0, 40, 0, 5806, 957,
+            0, 19, 2, 7990, 412, 19, 0, 0, 9, 0, 0, 0, 0, 0, 54, 75,
+            0, 0, 20, 1, 49, 0, 0, 0, 37, 6513, 0, 4, 1, 393, 0, 0,
+            84, 0, 8, 9, 0, 0, 42, 0, 42, 0, 25, 0, 52, 18, 310, 31,
+            0, 12, 93, 84, 0, 7461, 22, 48, 11, 30, 0, 1320, 3, 0,
+            61, 7826, 77, 0, 0, 0,
+        ),
+    ),
+    "qwen35": (
+        2048,
+        512,
+        (
+            4, 4, 13, 28, 13, 12, 1, 11, 28, 20, 0, 3, 6, 3, 14, 2987,
+            5, 38, 8, 10, 11, 11, 16, 11, 23, 6, 2553, 9, 2230, 12,
+            21, 1369,
+        ),
+        (
+            0, 0, 0, 5024, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 1172, 0, 40, 0, 0, 0, 1,
+        ),
+    ),
+}
+
+
+@unittest.skipIf(not has_triton(), "Requires Triton")
+class TestGroupedMMIsolation(TestCase):
+    def setUp(self):
+        super().setUp()
+        import torch._inductor.lowering
+        from torch._inductor.kernel import mm_common, mm_grouped
+
+        self.common = mm_common
+        self.grouped = mm_grouped
+
+    @parametrize("ppu_version", [None, "13.0"])
+    @parametrize("ctas_per_sm", [1, 2, 4])
+    def test_grid(self, ppu_version, ctas_per_sm):
+        meta = {"NUM_SMS": 39, "CTAS_PER_SM": ctas_per_sm}
+        expected = (39 * (ctas_per_sm if ppu_version else 1), 1, 1)
+        with patch.object(torch.version, "ppu", ppu_version, create=True):
+            self.assertEqual(self.common.persistent_grouped_mm_grid(meta), expected)
+            self.assertEqual(
+                self.common.persistent_grouped_mm_grid.sympy_call(meta), expected
+            )
+            self.assertEqual(
+                self.common.persistent_grouped_mm_grid({"NUM_SMS": 39}), (39, 1, 1)
+            )
+
+    @parametrize("ppu_version", [None, "13.0"])
+    @parametrize("capability", [(8, 0), (8, 9), (9, 0)])
+    @parametrize("use_tma_load", [False, True])
+    def test_configs(self, ppu_version, capability, use_tma_load):
+        device = torch.device("cuda:1")
+        with (
+            patch.object(torch.version, "ppu", ppu_version, create=True),
+            patch.object(torch.cuda, "get_device_capability", return_value=capability)
+            as get_capability,
+        ):
+            configs = self.grouped.grouped_mm_configs(device, use_tma_load)
+        if ppu_version and not use_tma_load and capability == (8, 9):
+            self.assertIs(configs, self.grouped._PPU_CONFIGS)
+            self.assertEqual(len(configs), 576)
+            self.assertEqual({c.kwargs["CTAS_PER_SM"] for c in configs}, {1, 2, 4})
+            self.assertEqual({c.kwargs["BLOCK_K"] for c in configs}, {32, 64, 128, 256})
+        else:
+            self.assertIs(configs, self.grouped._NV_CONFIGS)
+            self.assertEqual(len(configs), 144)
+            for config in configs:
+                self.assertNotIn("CTAS_PER_SM", config.kwargs)
+        for config in configs:
+            self.assertNotIn("EVEN_K", config.kwargs)
+        if ppu_version and not use_tma_load:
+            get_capability.assert_called_once_with(device)
+        else:
+            get_capability.assert_not_called()
+
+    @parametrize("ppu_version", [None, "13.0"])
+    @parametrize("capability", [(7, 5), (8, 9), (9, 0)])
+    @parametrize("available", [False, True])
+    def test_capability_gate(self, ppu_version, capability, available):
+        device = torch.device("cuda:1")
+        mat_a = Mock()
+        mat_b = Mock()
+        mat_a.get_device.return_value = device
+        mat_a.get_size.return_value = [17, 128]
+        mat_b.get_size.return_value = [128, 65]
+        with (
+            patch.object(torch.version, "ppu", ppu_version, create=True),
+            patch.object(torch.version, "hip", None),
+            patch.object(torch.cuda, "is_available", return_value=available),
+            patch.object(torch.cuda, "get_device_capability", return_value=capability)
+            as get_capability,
+            patch.object(self.grouped, "has_triton", return_value=True),
+        ):
+            actual = self.grouped.can_use_triton_kernel(
+                mat_a, mat_b, object(), None, None
+            )
+        self.assertEqual(
+            actual, available and capability >= ((8, 0) if ppu_version else (9, 0))
+        )
+        if not available:
+            get_capability.assert_not_called()
+        elif ppu_version:
+            get_capability.assert_called_once_with(device)
+        else:
+            get_capability.assert_called_once_with()
+
+    @parametrize("is_ppu", [False, True])
+    @parametrize(
+        "a_is_2d,b_is_2d",
+        [(False, False), (False, True), (True, False), (True, True)],
+    )
+    @parametrize("scaled", [False, True])
+    @parametrize("use_tma_load", [False, True])
+    def test_template_branches(self, is_ppu, a_is_2d, b_is_2d, scaled, use_tma_load):
+        import jinja2
+
+        source = (
+            Path(__file__).resolve().parents[2]
+            / "torch/_inductor/kernel/templates/triton_mm_grouped.py.jinja"
+        ).read_text()
+        template = jinja2.Environment(undefined=jinja2.StrictUndefined).from_string(source)
+        text = template.render(
+            IS_PPU=is_ppu,
+            A_IS_2D=a_is_2d,
+            B_IS_2D=b_is_2d,
+            A_IS_K_MAJOR=True,
+            B_IS_K_MAJOR=True,
+            SCALED=scaled,
+            USE_FAST_ACCUM=False,
+            USE_TMA_LOAD=use_tma_load,
+            USE_EXPERIMENTAL_MAKE_TENSOR_DESCRIPTOR=False,
+            size=lambda name, dim: 128,
+            stride=lambda name, dim: 1,
+            def_kernel=lambda *args: "def kernel():",
+            store_output=lambda *args, **kwargs: "pass",
+        )
+        ast.parse(text)
+        self.assertNotIn("EVEN_K", text)
+        self.assertNotIn("offs_k0", text)
+        if is_ppu:
+            self.assertIn("tidx += NUM_SMS * CTAS_PER_SM", text)
+        else:
+            self.assertIn("tidx += NUM_SMS\n", text)
+            self.assertNotIn("CTAS_PER_SM", text)
+        if not use_tma_load:
+            self.assertIn("offs_k = block_offs_k + k_start_offset", text)
+            self.assertIn(
+                "a_mask = (offs_am[:, None] < m_size) & (block_offs_k[None, :] < k_size)",
+                text,
+            )
+            self.assertIn(
+                "b_mask = (offs_bn[:, None] < n_size) & (block_offs_k[None, :] < k_size)",
+                text,
+            )
+            self.assertIn("a_ptrs += BLOCK_K\n", text)
+            self.assertIn("b_ptrs += BLOCK_K\n", text)
+
+
+@unittest.skipIf(
+    not (getattr(torch.version, "ppu", None) and TEST_CUDA and has_triton()),
+    "Requires PPU and Triton",
+)
+class TestGroupedMMPPU(InductorTestCase):
+    def check_compiled(
+        self, a, b, offs, expected, ctas_per_sm, block_m=16, block_n=64
+    ):
+        import torch._inductor.lowering
+        from torch._inductor import config
+        from torch._inductor.codecache import PyCodeCache
+        from torch._inductor.kernel.mm_grouped import Config
+        from torch._inductor.utils import get_num_sms, run_and_get_code
+
+        if torch.cuda.get_device_capability(a.device) < (8, 0):
+            self.skipTest("Requires PPU SM80 or later")
+        cfg = Config(
+            {
+                "BLOCK_M": block_m,
+                "BLOCK_N": block_n,
+                "BLOCK_K": 32,
+                "NUM_CONSUMER_GROUPS": 1,
+                "CTAS_PER_SM": ctas_per_sm,
+            },
+            num_stages=3,
+            num_warps=4,
+        )
+        torch._dynamo.reset()
+        compiled = torch.compile(
+            F.grouped_mm,
+            fullgraph=True,
+            dynamic=False,
+            options={
+                "max_autotune_gemm": True,
+                "max_autotune_gemm_backends": "TRITON",
+                "triton.cudagraphs": False,
+            },
+        )
+        with (
+            config.patch(fx_graph_cache=False, fx_graph_remote_cache=False),
+            patch(
+                "torch._inductor.kernel.mm_grouped.grouped_mm_configs", return_value=[cfg]
+            ),
+        ):
+            actual, code = run_and_get_code(compiled, a, b, offs=offs)
+        text = "\n".join(code)
+        self.assertIn("triton_tem_fused", text)
+        self.assertRegex(text, rf"CTAS_PER_SM\s*:\s*tl.constexpr\s*=\s*{ctas_per_sm}\b")
+        self.assertNotIn("EVEN_K", text)
+        self.assertNotIn("offs_k0", text)
+        self.assertIn("offs_k = block_offs_k + k_start_offset", text)
+        self.assertIn(
+            "a_mask = (offs_am[:, None] < m_size) & (block_offs_k[None, :] < k_size)",
+            text,
+        )
+        self.assertIn(
+            "b_mask = (offs_bn[:, None] < n_size) & (block_offs_k[None, :] < k_size)",
+            text,
+        )
+        self.assertIn(f", {get_num_sms() * ctas_per_sm}, 1, 1, stream=", text)
+        self.assertIn("tidx += NUM_SMS * CTAS_PER_SM", text)
+        direct = PyCodeCache.load(text).call([a, b, offs])[0]
+        self.assertEqual(actual, expected, atol=0.125, rtol=0.01)
+        self.assertEqual(direct, actual, atol=0, rtol=0)
+        return actual
+
+    @onlyCUDA
+    @parametrize("ctas_per_sm", [1, 2, 4])
+    @parametrize("k_stride", [1, 2])
+    @parametrize("empty_groups", [False, True])
+    @dtypes(torch.bfloat16)
+    def test_ragged_k(self, device, dtype, ctas_per_sm, k_stride, empty_groups):
+        m, n, k = 17, 65, 128
+        a = torch.randn(k * k_stride, 24, device=device, dtype=dtype).t()[:m, ::k_stride]
+        b = torch.randn(k * k_stride, 72, device=device, dtype=dtype)[::k_stride, :n]
+        ends = [0, 48, 48, 128] if empty_groups else [48, 128]
+        offs = torch.tensor(ends, device=device, dtype=torch.int32)
+        a_ref, b_ref = a.cpu().double(), b.cpu().double()
+        ref = []
+        start = 0
+        for end in ends:
+            ref.append(a_ref[:, start:end] @ b_ref[start:end, :])
+            start = end
+        expected = torch.stack(ref).to(device=device, dtype=dtype)
+        self.check_compiled(a, b, offs, expected, ctas_per_sm)
+
+    @onlyCUDA
+    @parametrize("ctas_per_sm", [1, 2, 4])
+    @parametrize("k", [64, 70])
+    @dtypes(torch.bfloat16)
+    def test_ragged_m_and_k_tail(self, device, dtype, ctas_per_sm, k):
+        rows = [0, 16, 48, 0, 65]
+        n = 65
+        active = sum(rows)
+        padded_k = (k + 7) // 8 * 8
+        a = torch.randn(active, padded_k, device=device, dtype=dtype)[:, :k]
+        b = torch.randn(len(rows), n, padded_k, device=device, dtype=dtype)
+        b = b[:, :, :k].transpose(-2, -1)
+        offs = torch.tensor(rows, device=device, dtype=torch.int32).cumsum(
+            0, dtype=torch.int32
+        )
+        a_ref, b_ref = a.cpu().double(), b.cpu().double()
+        ref = []
+        start = 0
+        for group, count in enumerate(rows):
+            ref.append(a_ref[start : start + count] @ b_ref[group])
+            start += count
+        expected = torch.cat(ref).to(device=device, dtype=dtype)
+        self.check_compiled(a, b, offs, expected, ctas_per_sm)
+
+    @onlyCUDA
+    @parametrize("model", ["deepseek", "qwen3", "qwen35"])
+    @parametrize("role", ["forward", "activation_gradient", "weight_gradient"])
+    @dtypes(torch.bfloat16)
+    def test_torchtitan_trace(self, device, dtype, model, role):
+        k, n, forward_lengths, backward_lengths = _TRACE_CASES[model]
+        lengths = forward_lengths if role == "forward" else backward_lengths
+        total, groups = sum(lengths), len(lengths)
+        if role == "weight_gradient":
+            a_shape, b_shape = (k, total), (total, n)
+            a_stride, b_stride = (1, k), (n, 1)
+        else:
+            a_shape, b_shape = (total, k), (groups, k, n)
+            a_stride = (k, 1)
+            b_stride = (k * n, 1, k) if role == "forward" else (k * n, n, 1)
+        a = torch.empty_strided(a_shape, a_stride, device=device, dtype=dtype)
+        b = torch.empty_strided(b_shape, b_stride, device=device, dtype=dtype)
+        a.normal_(0, 0.05)
+        b.normal_(0, 0.05)
+        offs = torch.tensor(lengths, device=device, dtype=torch.int32).cumsum(
+            0, dtype=torch.int32
+        )
+        expected = F.grouped_mm(a, b, offs=offs)
+        actual = self.check_compiled(a, b, offs, expected, 2, block_m=128, block_n=128)
+        self.assertEqual(actual, expected, atol=0.02, rtol=0.02)
+        start = 0
+        for group, length in enumerate(lengths):
+            end = start + length
+            if length and group in {0, groups // 2, groups - 1}:
+                if role == "weight_gradient":
+                    left, right, selected = a[:, start:end], b[start:end], actual[group]
+                else:
+                    left, right, selected = a[start:end], b[group], actual[start:end]
+                rows = sorted({0, left.shape[0] // 2, left.shape[0] - 1})
+                cols = sorted({0, right.shape[1] // 2, right.shape[1] - 1})
+                reference = left[rows].cpu().double() @ right[:, cols].cpu().double()
+                self.assertEqual(
+                    selected[rows][:, cols].cpu().double(),
+                    reference,
+                    atol=0.02,
+                    rtol=0.02,
+                )
+            start = end
+
+    @onlyCUDA
+    @dtypes(torch.bfloat16)
+    def test_torchtitan_compiled_backward(self, device, dtype):
+        from torch._inductor import config
+        from torch._inductor.kernel.mm_grouped import Config
+        from torch._inductor.utils import run_and_get_code
+
+        k, n, lengths, _ = _TRACE_CASES["deepseek"]
+        total, groups = sum(lengths), len(lengths)
+        a = torch.randn(total, k, device=device, dtype=dtype) * 0.05
+        b = torch.randn(groups, n, k, device=device, dtype=dtype).transpose(-2, -1)
+        b = b * 0.05
+        a.requires_grad_()
+        b.requires_grad_()
+        a_ref = a.detach().clone().requires_grad_()
+        b_ref = b.detach().clone().requires_grad_()
+        offs = torch.tensor(lengths, device=device, dtype=torch.int32).cumsum(
+            0, dtype=torch.int32
+        )
+        grad = torch.randn(total, n, device=device, dtype=dtype) * 0.05
+        expected = F.grouped_mm(a_ref, b_ref, offs=offs)
+        expected.backward(grad)
+        cfg = Config(
+            {
+                "BLOCK_M": 128,
+                "BLOCK_N": 128,
+                "BLOCK_K": 32,
+                "NUM_CONSUMER_GROUPS": 1,
+                "CTAS_PER_SM": 2,
+            },
+            num_stages=3,
+            num_warps=4,
+        )
+        compiled = torch.compile(
+            F.grouped_mm,
+            fullgraph=True,
+            dynamic=False,
+            options={
+                "max_autotune_gemm": True,
+                "max_autotune_gemm_backends": "TRITON",
+                "triton.cudagraphs": False,
+            },
+        )
+
+        def train():
+            out = compiled(a, b, offs=offs)
+            out.backward(grad)
+            return out
+
+        with (
+            config.patch(fx_graph_cache=False, fx_graph_remote_cache=False),
+            patch(
+                "torch._inductor.kernel.mm_grouped.grouped_mm_configs", return_value=[cfg]
+            ),
+        ):
+            actual, code = run_and_get_code(train)
+        backward = "\n".join(text for text in code if "_backward" in text)
+        self.assertGreaterEqual(backward.count("tidx += NUM_SMS * CTAS_PER_SM"), 2)
+        self.assertNotIn("EVEN_K", backward)
+        self.assertEqual(actual, expected, atol=0.02, rtol=0.02)
+        self.assertEqual(a.grad, a_ref.grad, atol=0.02, rtol=0.02)
+        self.assertEqual(b.grad, b_ref.grad, atol=0.02, rtol=0.02)
+
+
+instantiate_parametrized_tests(TestGroupedMMIsolation)
+instantiate_device_type_tests(TestGroupedMMPPU, globals(), only_for="cuda")
+
+if __name__ == "__main__":
+    run_tests()
