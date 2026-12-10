@@ -38,11 +38,11 @@ on:
       runner:
         description: Runner label; requires at least 8 vCPUs and 32GB RAM
         type: string
-        default: x86-ubuntu2404-8-32
+        default: x86-ubuntu2404-64-256
       max-jobs:
         description: Compile jobs; default 128, memory-capped; 0 selects by CPU count
         type: string
-        default: "128"
+        default: "64"
       link-jobs:
         description: Concurrent links (Ninja job pool)
         type: string
