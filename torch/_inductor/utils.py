@@ -1977,6 +1977,14 @@ def using_b200() -> bool:
     return device_properties.major == 10
 
 
+def is_ppu_sm89(device: torch.device | None) -> bool:
+    return bool(getattr(torch.version, "ppu", None)) and (
+        device is not None
+        and device.type == "cuda"
+        and torch.cuda.get_device_capability(device) == (8, 9)
+    )
+
+
 def is_nvidia_sm100_or_later() -> bool:
     """Return true for NVIDIA CUDA devices with compute capability SM100+."""
     return (
