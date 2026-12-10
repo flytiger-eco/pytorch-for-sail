@@ -1,7 +1,10 @@
+"""Shared-read cat hooks; callers gate on the actual PPU SM89 device before importing."""
+
 from __future__ import annotations
 
 import dataclasses
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 import torch
 from torch.utils._ordered_set import OrderedSet
@@ -9,8 +12,47 @@ from torch.utils._ordered_set import OrderedSet
 from . import config, ir
 from .dependencies import MemoryDep
 from .ir import is_triton, TensorBox
-from .utils import is_ppu_sm89, sympy_product
+from .utils import sympy_product
 from .virtualized import V
+
+
+if TYPE_CHECKING:
+    from .graph import GraphLowering
+    from .scheduler import BaseSchedulerNode
+
+
+def clear_pending_cat(graph: GraphLowering, node: torch.fx.Node) -> None:
+    # The cast may fall back; never keep a deferred cat record after consumption.
+    if getattr(graph, "pending_shared_read_cats", None):
+        graph.pending_shared_read_cats.pop(node, None)
+
+
+def is_pending_shared_read_cat(
+    graph: GraphLowering, node: torch.fx.Node, result: object
+) -> bool:
+    if len(node.users) != 1:
+        return False
+    records = getattr(graph, "pending_shared_read_cats", None)
+    if not records:
+        return False
+    pending = records.get(next(iter(node.users)))
+    return pending is not None and pending.result is result
+
+
+def can_fuse_with_reduction(
+    node1: BaseSchedulerNode, node2: BaseSchedulerNode
+) -> bool:
+    blocked = getattr(V.graph, "no_fuse_with_reduction", None)
+    if (
+        blocked
+        and (node1.is_reduction() or node2.is_reduction())
+        and ((node1.get_buffer_names() | node2.get_buffer_names()) & blocked)
+    ):
+        from .scheduler import WhyNoFuse
+
+        WhyNoFuse(node1, node2)("shared-read cat preserves independent reduction")
+        return False
+    return True
 
 
 @dataclasses.dataclass(frozen=True)
@@ -50,12 +92,11 @@ def _cat_terminal_cast(node: torch.fx.Node) -> torch.fx.Node | None:
 def _create_shared_read_cat(inputs: Sequence[TensorBox], dim: int) -> TensorBox:
     result = TensorBox(ir.ConcatKernel.create(inputs, dim))
     # Block fusion with reductions only; do not break read reuse between the two pointwise branches.
-    if is_ppu_sm89(result.get_device()):
-        if getattr(V.graph, "no_fuse_with_reduction", None) is None:
-            V.graph.no_fuse_with_reduction = OrderedSet()
-        V.graph.no_fuse_with_reduction.update(
-            inp.get_name() for inp in result.data.data.inputs
-        )
+    if getattr(V.graph, "no_fuse_with_reduction", None) is None:
+        V.graph.no_fuse_with_reduction = OrderedSet()
+    V.graph.no_fuse_with_reduction.update(
+        inp.get_name() for inp in result.data.data.inputs
+    )
     return result
 
 
@@ -133,51 +174,57 @@ def _cat_inputs_share_read(inputs: Sequence[TensorBox]) -> bool:
     )
 
 
-def try_shared_read_cat(inputs: Sequence[TensorBox], dim: int) -> TensorBox | None:
-    if is_ppu_sm89(inputs[0].get_device()):
-        if not _cat_inputs_share_read(inputs):
-            return None
-        if (cast_node := _cat_terminal_cast(V.current_node)) is not None:
-            from .lowering import pointwise_cat
+def try_shared_read_cat(
+    inputs: Sequence[TensorBox],
+    dim: int,
+    *,
+    has_multi_consumers: bool,
+    horizontal_fuse_cat: bool,
+    fusable_reduction: bool,
+) -> TensorBox | None:
+    if has_multi_consumers or not horizontal_fuse_cat or fusable_reduction:
+        return None
+    if not _cat_inputs_share_read(inputs):
+        return None
+    if (cast_node := _cat_terminal_cast(V.current_node)) is not None:
+        from .lowering import pointwise_cat
 
-            # Keep the cat IR legal until the cast consumes it and decides the final output storage.
-            result = pointwise_cat(inputs, dim)
-            if getattr(V.graph, "pending_shared_read_cats", None) is None:
-                V.graph.pending_shared_read_cats = {}
-            V.graph.pending_shared_read_cats[cast_node] = PendingSharedReadCat(
-                result, tuple(inputs), dim, V.current_node
-            )
-            return result
-        # Compute over the common input domain and write output slices directly so reads and intermediates are reused.
-        return _create_shared_read_cat(inputs, dim)
-    return None
+        # Keep the cat IR legal until the cast consumes it and decides the final output storage.
+        result = pointwise_cat(inputs, dim)
+        if getattr(V.graph, "pending_shared_read_cats", None) is None:
+            V.graph.pending_shared_read_cats = {}
+        V.graph.pending_shared_read_cats[cast_node] = PendingSharedReadCat(
+            result, tuple(inputs), dim, V.current_node
+        )
+        return result
+    # Compute over the common input domain and write output slices directly so reads and intermediates are reused.
+    return _create_shared_read_cat(inputs, dim)
 
 
 def try_pushdown_terminal_cast(x: TensorBox, dtype: torch.dtype) -> TensorBox | None:
-    if is_ppu_sm89(x.get_device()):
-        if not getattr(V.graph, "pending_shared_read_cats", None):
-            return None
-        pending = V.graph.pending_shared_read_cats.pop(V.current_node, None)
-        if (
-            pending is not None
-            and pending.result is x
-            and isinstance(x.data, ir.StorageBox)
-            and isinstance(x.data.data, ir.Pointwise)
-            and not config.force_pointwise_cat
-        ):
-            from .lowering import to_dtype
+    if not getattr(V.graph, "pending_shared_read_cats", None):
+        return None
+    pending = V.graph.pending_shared_read_cats.pop(V.current_node, None)
+    if (
+        pending is not None
+        and pending.result is x
+        and isinstance(x.data, ir.StorageBox)
+        and isinstance(x.data.data, ir.Pointwise)
+        and not config.force_pointwise_cat
+    ):
+        from .lowering import to_dtype
 
-            src_dtype = x.get_dtype()
-            low_pr_fp = (torch.bfloat16, torch.float16)
-            use_compute_types = not (
-                config.emulate_precision_casts
-                and (src_dtype in low_pr_fp or dtype in low_pr_fp)
-            )
-            # Only move the terminal cast; producer type promotion and rounding stay put.
-            converted = [
-                to_dtype(inp, dtype, copy=True, use_compute_types=use_compute_types)
-                for inp in pending.inputs
-            ]
-            with V.graph.set_current_node(pending.node):
-                return _create_shared_read_cat(converted, pending.dim)
+        src_dtype = x.get_dtype()
+        low_pr_fp = (torch.bfloat16, torch.float16)
+        use_compute_types = not (
+            config.emulate_precision_casts
+            and (src_dtype in low_pr_fp or dtype in low_pr_fp)
+        )
+        # Only move the terminal cast; producer type promotion and rounding stay put.
+        converted = [
+            to_dtype(inp, dtype, copy=True, use_compute_types=use_compute_types)
+            for inp in pending.inputs
+        ]
+        with V.graph.set_current_node(pending.node):
+            return _create_shared_read_cat(converted, pending.dim)
     return None

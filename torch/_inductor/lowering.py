@@ -996,11 +996,10 @@ def _foreach_map(subgraph, *args, **kwargs):
 @register_lowering(prims.convert_element_type, type_promotion_kind=None)
 def _convert_element_type(x: TensorBox, dtype: torch.dtype):
     if is_ppu_sm89(x.get_device()):
-        if getattr(V.graph, "pending_shared_read_cats", None):
-            from .ppu_shared_read_cat import try_pushdown_terminal_cast
+        from .ppu_shared_read_cat import try_pushdown_terminal_cast
 
-            if (result := try_pushdown_terminal_cast(x, dtype)) is not None:
-                return result
+        if (result := try_pushdown_terminal_cast(x, dtype)) is not None:
+            return result
     if dtype.is_complex or x.get_dtype().is_complex:
         if x.get_size():
             # Decompose since aa aten fallback is more friendly for c++ codegen.
@@ -2344,15 +2343,18 @@ def cat(inputs, dim=0):
         )
 
         if is_ppu_sm89(inputs[0].get_device()):
-            if (
-                not has_multi_consumers
-                and horizontal_fuse_cat
-                and not fusable_reduction
-            ):
-                from .ppu_shared_read_cat import try_shared_read_cat
+            from .ppu_shared_read_cat import try_shared_read_cat
 
-                if (result := try_shared_read_cat(inputs, dim)) is not None:
-                    return result
+            if (
+                result := try_shared_read_cat(
+                    inputs,
+                    dim,
+                    has_multi_consumers=has_multi_consumers,
+                    horizontal_fuse_cat=horizontal_fuse_cat,
+                    fusable_reduction=fusable_reduction,
+                )
+            ) is not None:
+                return result
         if not has_multi_consumers and (fuse_pointwise_use or horizontal_fuse_cat):
             return pointwise_cat(inputs, dim)
 

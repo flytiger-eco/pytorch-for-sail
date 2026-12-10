@@ -7377,15 +7377,9 @@ class Scheduler:
             return False
 
         if is_ppu_sm89(node1.get_device()):
-            if (
-                getattr(V.graph, "no_fuse_with_reduction", None)
-                and (node1.is_reduction() or node2.is_reduction())
-                and (
-                    (node1.get_buffer_names() | node2.get_buffer_names())
-                    & V.graph.no_fuse_with_reduction
-                )
-            ):
-                WhyNoFuse(node1, node2)("shared-read cat preserves independent reduction")
+            from .ppu_shared_read_cat import can_fuse_with_reduction
+
+            if not can_fuse_with_reduction(node1, node2):
                 return False
 
         if index_equivalent_dep_names is not None:
