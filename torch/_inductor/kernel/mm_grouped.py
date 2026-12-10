@@ -69,15 +69,19 @@ _NV_CONFIGS = [
 _PPU_CONFIGS = [
     Config(
         {
-            **config.kwargs,
+            "BLOCK_M": block_size_m,
+            "BLOCK_N": block_size_n,
             "BLOCK_K": block_size_k,
+            "NUM_CONSUMER_GROUPS": 1,
             "CTAS_PER_SM": ctas_per_sm,
         },
-        num_stages=config.num_stages,
-        num_warps=config.num_warps,
+        num_stages=num_stages,
+        num_warps=num_warps,
     )
-    for config in _NV_CONFIGS
-    if config.kwargs["BLOCK_K"] == 64
+    for block_size_m in [16, 32, 64, 128]
+    for block_size_n in [64, 128, 256]
+    for num_stages in [3, 4]
+    for num_warps in [4, 8]
     for block_size_k in [32, 64, 128, 256]
     for ctas_per_sm in [1, 2, 4]
 ]
@@ -272,14 +276,20 @@ def can_use_triton_kernel(
     scale_result: TensorBox | None,
 ) -> bool:
     device = mat_a.get_device()
-    if device.type != "cuda" or not torch.cuda.is_available() or torch.version.hip:
+    if not torch.cuda.is_available():
         return False
     if is_ppu_sm89(device):
-        supported_arch = True
+        if torch.version.hip:
+            return False
     else:
-        supported_arch = torch.cuda.get_device_capability(device) >= (9, 0)
-    if not supported_arch:
-        return False
+        if device.type != "cuda":
+            return False
+        if not (
+            torch.cuda.is_available()
+            and torch.cuda.get_device_capability() >= (9, 0)
+            and not torch.version.hip
+        ):
+            return False
     if not has_triton():
         return False
 

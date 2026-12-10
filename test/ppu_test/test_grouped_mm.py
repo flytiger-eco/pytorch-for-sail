@@ -3,7 +3,7 @@ import ast
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import call, Mock, patch
 
 import torch
 import torch.nn.functional as F
@@ -479,6 +479,98 @@ class TestGroupedMMIsolation(TestCase):
         else:
             get_capability.assert_not_called()
 
+    def test_ppu_configs_are_independent(self):
+        tree = ast.parse(Path(self.grouped.__file__).read_text())
+        assignment = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "_PPU_CONFIGS"
+                for target in node.targets
+            )
+        )
+        self.assertNotIn(
+            "_NV_CONFIGS",
+            {node.id for node in ast.walk(assignment) if isinstance(node, ast.Name)},
+        )
+        namespace = {"Config": self.grouped.Config}
+        exec(
+            compile(
+                ast.Module(body=[assignment], type_ignores=[]),
+                "<ppu_configs>",
+                "exec",
+            ),
+            namespace,
+        )
+        configs = namespace["_PPU_CONFIGS"]
+        actual = [
+            (
+                c.kwargs["BLOCK_M"],
+                c.kwargs["BLOCK_N"],
+                c.num_stages,
+                c.num_warps,
+                c.kwargs["BLOCK_K"],
+                c.kwargs["CTAS_PER_SM"],
+            )
+            for c in configs
+        ]
+        expected = [
+            (m, n, stages, warps, k, ctas)
+            for m in [16, 32, 64, 128]
+            for n in [64, 128, 256]
+            for stages in [3, 4]
+            for warps in [4, 8]
+            for k in [32, 64, 128, 256]
+            for ctas in [1, 2, 4]
+        ]
+        self.assertEqual(len(actual), 576)
+        self.assertEqual(len(set(actual)), 576)
+        self.assertEqual(actual, expected)
+        self.assertEqual(configs, self.grouped._PPU_CONFIGS)
+        for c in configs:
+            self.assertEqual(c.kwargs["NUM_CONSUMER_GROUPS"], 1)
+            self.assertEqual(
+                set(c.kwargs),
+                {"BLOCK_M", "BLOCK_N", "BLOCK_K", "NUM_CONSUMER_GROUPS", "CTAS_PER_SM"},
+            )
+
+    def test_capability_gate_isolation(self):
+        tree = ast.parse(Path(self.grouped.__file__).read_text())
+        function = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "can_use_triton_kernel"
+        )
+        branch = next(
+            node
+            for node in function.body
+            if isinstance(node, ast.If)
+            and isinstance(node.test, ast.Call)
+            and isinstance(node.test.func, ast.Name)
+            and node.test.func.id == "is_ppu_sm89"
+        )
+        expected = ast.parse(
+            "torch.cuda.is_available() "
+            "and torch.cuda.get_device_capability() >= (9, 0) "
+            "and not torch.version.hip",
+            mode="eval",
+        ).body
+        self.assertTrue(
+            any(
+                isinstance(node, ast.UnaryOp)
+                and isinstance(node.op, ast.Not)
+                and ast.dump(node.operand) == ast.dump(expected)
+                for statement in branch.orelse
+                for node in ast.walk(statement)
+            )
+        )
+        self.assertNotIn(
+            "supported_arch",
+            {node.id for node in ast.walk(function) if isinstance(node, ast.Name)},
+        )
+
     @parametrize("ppu_version", [None, "13.0"])
     @parametrize("capability", [(7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (10, 0)])
     @parametrize("available", [False, True])
@@ -509,18 +601,48 @@ class TestGroupedMMIsolation(TestCase):
         if not available:
             get_capability.assert_not_called()
         else:
-            expected_queries = 2 if ppu_version and capability != (8, 9) else 1
-            self.assertEqual(get_capability.call_count, expected_queries)
-            for args, kwargs in get_capability.call_args_list:
-                self.assertEqual(args, (device,))
-                self.assertEqual(kwargs, {})
+            expected_calls = [call(device)] if ppu_version else []
+            if not ppu_version or capability != (8, 9):
+                expected_calls.append(call())
+            self.assertListEqual(list(get_capability.call_args_list), expected_calls)
 
+    @parametrize("ppu_version", [None, "13.0"])
+    @parametrize("default_capability", [(8, 0), (9, 0)])
+    def test_capability_gate_device_scope(self, ppu_version, default_capability):
+        device = torch.device("cuda:1")
+        mat_a, mat_b = Mock(), Mock()
+        mat_a.get_device.return_value = device
+        mat_a.get_size.return_value = [17, 128]
+        mat_b.get_size.return_value = [128, 65]
+        with (
+            patch.object(torch.version, "ppu", ppu_version, create=True),
+            patch.object(torch.version, "hip", None),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(
+                torch.cuda,
+                "get_device_capability",
+                side_effect=lambda target=None: (
+                    (8, 9) if target == device else default_capability
+                ),
+            ) as get_capability,
+            patch.object(self.grouped, "has_triton", return_value=True),
+        ):
+            actual = self.grouped.can_use_triton_kernel(
+                mat_a, mat_b, object(), None, None
+            )
+        self.assertEqual(actual, bool(ppu_version) or default_capability >= (9, 0))
+        self.assertListEqual(
+            list(get_capability.call_args_list),
+            [call(device)] if ppu_version else [call()],
+        )
+
+    @parametrize("ppu_version", [None, "13.0"])
     @parametrize("available", [False, True])
-    def test_ppu_cpu_capability_gate(self, available):
+    def test_ppu_cpu_capability_gate(self, ppu_version, available):
         mat_a, mat_b = Mock(), Mock()
         mat_a.get_device.return_value = torch.device("cpu")
         with (
-            patch.object(torch.version, "ppu", "13.0", create=True),
+            patch.object(torch.version, "ppu", ppu_version, create=True),
             patch.object(torch.version, "hip", None),
             patch.object(torch.cuda, "is_available", return_value=available),
             patch.object(torch.cuda, "get_device_capability") as get_capability,
@@ -532,8 +654,9 @@ class TestGroupedMMIsolation(TestCase):
 
     @parametrize("ppu_version", [None, "13.0"])
     @parametrize("hip_version", [None, "6.0"])
+    @parametrize("capability", [(8, 9), (9, 0)])
     @parametrize("triton_available", [False, True])
-    def test_backend_gate(self, ppu_version, hip_version, triton_available):
+    def test_backend_gate(self, ppu_version, hip_version, capability, triton_available):
         mat_a, mat_b = Mock(), Mock()
         mat_a.get_device.return_value = torch.device("cuda:1")
         mat_a.get_size.return_value = [17, 128]
@@ -542,13 +665,18 @@ class TestGroupedMMIsolation(TestCase):
             patch.object(torch.version, "ppu", ppu_version, create=True),
             patch.object(torch.version, "hip", hip_version),
             patch.object(torch.cuda, "is_available", return_value=True),
-            patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)),
+            patch.object(torch.cuda, "get_device_capability", return_value=capability),
             patch.object(self.grouped, "has_triton", return_value=triton_available),
         ):
             actual = self.grouped.can_use_triton_kernel(
                 mat_a, mat_b, object(), None, None
             )
-        self.assertEqual(actual, hip_version is None and triton_available)
+        self.assertEqual(
+            actual,
+            hip_version is None
+            and triton_available
+            and (bool(ppu_version) or capability >= (9, 0)),
+        )
 
     @parametrize("ppu_version", [None, "13.0"])
     @parametrize("capability", [(8, 9), (9, 0)])
