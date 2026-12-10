@@ -501,7 +501,10 @@ class TestGroupedMMIsolation(TestCase):
     @parametrize("capability", [(8, 9), (9, 0)])
     @parametrize("use_tma_load", [False, True])
     @parametrize("ctas_per_sm", [None, 4])
-    def test_choice_isolation(self, ppu_version, capability, use_tma_load, ctas_per_sm):
+    @parametrize("scaled", [False, True])
+    def test_choice_isolation(
+        self, ppu_version, capability, use_tma_load, ctas_per_sm, scaled
+    ):
         source = ast.parse(Path(self.grouped.__file__).read_text())
         function = next(
             node
@@ -526,10 +529,13 @@ class TestGroupedMMIsolation(TestCase):
         mat_a.dtype = torch.bfloat16
         device = torch.device("cuda:1")
         mat_a.get_device.return_value = device
-        kwargs = {"USE_TMA_LOAD": use_tma_load, "SCALED": False}
+        kwargs = {"USE_TMA_LOAD": use_tma_load, "SCALED": scaled}
+        aten_choice = object()
         namespace = {
             **self.grouped.__dict__,
-            "choices": [],
+            "choices": [aten_choice],
+            "aten_choice": aten_choice,
+            "scaled": scaled,
             "kernel_template": kernel_template,
             "input_nodes": [mat_a],
             "layout": object(),
@@ -580,6 +586,63 @@ class TestGroupedMMIsolation(TestCase):
                 self.assertNotIn("CTAS_PER_SM", actual)
         self.assertEqual(cfg.kwargs, config_kwargs)
         self.assertEqual(namespace["kwargs"], kwargs)
+        self.assertEqual(
+            namespace["choices"],
+            [] if ppu_version and scaled and capability == (8, 9) else [aten_choice],
+        )
+
+    @parametrize("ppu_version", [None, "13.0"])
+    @parametrize("a_is_2d,b_is_2d", [(True, False), (False, True), (True, True)])
+    @parametrize("end,groups", [(0, 6), (1, 6), (6, 6), (17, 6), (31, 8), (32, 1)])
+    @parametrize("alignment", [8, 16])
+    def test_create_offsets(
+        self, ppu_version, a_is_2d, b_is_2d, end, groups, alignment
+    ):
+        box = Mock()
+        box.get_size.return_value = [groups]
+        box.get_dtype.return_value = torch.int32
+        box.get_device.return_value = torch.device("cpu")
+        graph = SimpleNamespace(
+            sizevars=SimpleNamespace(optimization_hint=lambda value: value)
+        )
+        with (
+            patch.object(torch.version, "ppu", ppu_version, create=True),
+            self.grouped.V.set_graph_handler(graph),
+        ):
+            actual = self.grouped.create_offsets(
+                box, a_is_2d, b_is_2d, end, end, end, alignment
+            )
+        self.assertEqual(actual.dtype, torch.int32)
+        self.assertEqual(actual.device, torch.device("cpu"))
+        self.assertEqual(actual.shape, (groups,))
+        self.assertEqual(actual[-1].item(), end)
+        self.assertEqual(
+            actual[:-1] % alignment, torch.zeros(groups - 1, dtype=torch.int32)
+        )
+        if ppu_version:
+            self.assertTrue((actual >= 0).all().item())
+            self.assertTrue((actual <= end).all().item())
+            self.assertTrue((actual[1:] >= actual[:-1]).all().item())
+        else:
+            expected = torch.arange(1, groups + 1, dtype=torch.float32) * (end / groups)
+            expected[:-1] = (expected[:-1] / alignment).round() * alignment
+            expected[-1] = end
+            self.assertEqual(actual, expected.to(torch.int32))
+
+    def test_create_offsets_zero_groups(self):
+        box = Mock()
+        box.get_size.return_value = [0]
+        box.get_dtype.return_value = torch.int32
+        box.get_device.return_value = torch.device("cpu")
+        graph = SimpleNamespace(
+            sizevars=SimpleNamespace(optimization_hint=lambda value: value)
+        )
+        with (
+            patch.object(torch.version, "ppu", "13.0", create=True),
+            self.grouped.V.set_graph_handler(graph),
+        ):
+            actual = self.grouped.create_offsets(box, True, False, 6, 32, 64, 8)
+        self.assertEqual(actual, torch.empty(0, dtype=torch.int32))
 
     @parametrize("scale_dtype", [torch.float32, torch.float8_e8m0fnu])
     def test_scaled_grouped_type_gate(self, scale_dtype):
@@ -739,11 +802,94 @@ class TestGroupedMMPPU(InductorTestCase):
         self.assertEqual(direct, actual, atol=0, rtol=0)
         return actual
 
+    def check_autotuned(self, a, b, offs, expected, scales=None, full_configs=False):
+        from torch._inductor import config
+        from torch._inductor.kernel import mm_grouped
+        from torch._inductor.select_algorithm import ExternKernelCaller
+        from torch._inductor.utils import run_and_get_code
+
+        if torch.cuda.get_device_capability(a.device) != (8, 9):
+            self.skipTest("Requires PPU SM89")
+        configs = [
+            mm_grouped.Config(
+                {
+                    "BLOCK_M": 16,
+                    "BLOCK_N": 64,
+                    "BLOCK_K": 32,
+                    "NUM_CONSUMER_GROUPS": 1,
+                    "CTAS_PER_SM": cta,
+                },
+                num_stages=3,
+                num_warps=4,
+            )
+            for cta in [1, 2, 4]
+        ]
+        torch._dynamo.reset()
+        compiled = torch.compile(
+            torch._scaled_grouped_mm if scales is not None else F.grouped_mm,
+            fullgraph=True,
+            dynamic=False,
+        )
+        inputs = [a, b]
+        op_kwargs = {"offs": offs}
+        if scales is not None:
+            inputs.extend(scales)
+            op_kwargs["out_dtype"] = torch.bfloat16
+        configs_patch = (
+            patch.object(
+                mm_grouped,
+                "grouped_mm_ppu_configs",
+                wraps=mm_grouped.grouped_mm_ppu_configs,
+            )
+            if full_configs
+            else patch.object(
+                mm_grouped, "grouped_mm_ppu_configs", return_value=configs
+            )
+        )
+        with (
+            config.patch(
+                {
+                    "force_disable_caches": True,
+                    "max_autotune_gemm": True,
+                    "max_autotune_gemm_backends": "ATEN,TRITON",
+                    "triton.cudagraphs": False,
+                }
+            ),
+            configs_patch,
+            patch.object(
+                mm_grouped,
+                "autotune_select_algorithm",
+                wraps=mm_grouped.autotune_select_algorithm,
+            ) as select,
+            patch.object(
+                mm_grouped, "create_offsets", wraps=mm_grouped.create_offsets
+            ) as generate,
+        ):
+            actual, code = run_and_get_code(compiled, *inputs, **op_kwargs)
+        select.assert_called_once()
+        choices = select.call_args.args[1]
+        self.assertGreaterEqual(len(choices), 2)
+        externs = [
+            choice for choice in choices if isinstance(choice, ExternKernelCaller)
+        ]
+        self.assertEqual(len(externs), 0 if scales is not None else 1)
+        if offs is not None:
+            self.assertGreater(generate.call_count, 0)
+        text = "\n".join(code)
+        if scales is not None:
+            self.assertIn("triton_tem_fused", text)
+            self.assertNotIn("torch.ops.aten._scaled_grouped_mm.default(", text)
+            self.assertEqual(actual, expected, atol=0.03, rtol=0.03)
+        else:
+            self.assertEqual(actual, expected, atol=0.125, rtol=0.01)
+        return actual
+
     @onlyCUDA
     @parametrize("ctas_per_sm", [1, 2, 4])
     @parametrize("layout", ["ragged_m", "ragged_n", "ragged_k", "batched"])
+    @parametrize("mixed_backend", [False, True])
     @dtypes(torch.float8_e4m3fn)
-    def test_scaled_rowwise(self, device, dtype, ctas_per_sm, layout):
+    def test_scaled_rowwise(self, device, dtype, ctas_per_sm, layout, mixed_backend):
         from torch._inductor.utils import is_triton_fp8_dtype_supported
 
         if not is_triton_fp8_dtype_supported(dtype, torch.device(device)):
@@ -802,14 +948,154 @@ class TestGroupedMMPPU(InductorTestCase):
             expected = torch.cat(ref, dim=1)
         else:
             expected = torch.stack(ref)
-        self.check_compiled(
-            a,
-            b,
-            offs,
-            expected.to(device=device, dtype=torch.bfloat16),
-            ctas_per_sm,
-            scales=(sa, sb),
+        expected = expected.to(device=device, dtype=torch.bfloat16)
+        if mixed_backend:
+            self.check_autotuned(a, b, offs, expected, scales=(sa, sb))
+        else:
+            self.check_compiled(a, b, offs, expected, ctas_per_sm, scales=(sa, sb))
+
+    @onlyCUDA
+    @parametrize("layout", ["ragged_m", "ragged_n", "ragged_k"])
+    @dtypes(torch.bfloat16)
+    def test_small_ragged_autotune(self, device, dtype, layout):
+        groups, m, n, k = 6, 16, 32, 64
+        if layout == "ragged_m":
+            m = groups
+            a = torch.randn(m, k, device=device, dtype=dtype)
+            b = torch.randn(groups, n, k, device=device, dtype=dtype).transpose(-2, -1)
+        elif layout == "ragged_n":
+            n = groups
+            a = torch.randn(groups, m, k, device=device, dtype=dtype)
+            b = torch.randn(n, k, device=device, dtype=dtype).t()
+        else:
+            k = groups
+            a = torch.randn(m, 8, device=device, dtype=dtype)[:, :k]
+            b = torch.randn(n, 8, device=device, dtype=dtype)[:, :k].t()
+        offs = torch.arange(1, groups + 1, device=device, dtype=torch.int32)
+        a_ref, b_ref = a.cpu().double(), b.cpu().double()
+        ref = []
+        for group in range(groups):
+            if layout == "ragged_m":
+                ref.append(a_ref[group : group + 1] @ b_ref[group])
+            elif layout == "ragged_n":
+                ref.append(a_ref[group] @ b_ref[:, group : group + 1])
+            else:
+                ref.append(a_ref[:, group : group + 1] @ b_ref[group : group + 1])
+        expected = (
+            torch.cat(ref, dim=1 if layout == "ragged_n" else 0)
+            if layout != "ragged_k"
+            else torch.stack(ref)
+        ).to(device=device, dtype=dtype)
+        self.check_autotuned(a, b, offs, expected, full_configs=layout == "ragged_m")
+
+    @onlyCUDA
+    @parametrize("backends", ["ATEN,TRITON", "TRITON", "ATEN"])
+    @parametrize("layout", ["ragged_m", "ragged_n", "ragged_k", "batched"])
+    @dtypes(torch.float8_e4m3fn)
+    def test_scaled_zero_groups_empty(self, device, dtype, backends, layout):
+        from torch._inductor import config
+        from torch._inductor.utils import run_and_get_code
+
+        m, n, k = 16, 32, 64
+        if layout == "ragged_m":
+            a_shape, b_shape = (0, k), (0, n, k)
+            sa_shape, sb_shape = (0,), (0, n)
+            out_shape, out_stride = (0, n), (n, 1)
+        elif layout == "ragged_n":
+            a_shape, b_shape = (0, m, k), (0, k)
+            sa_shape, sb_shape = (0, m), (0,)
+            out_shape, out_stride = (m, 0), (0, 1)
+        elif layout == "ragged_k":
+            a_shape, b_shape = (m, k), (n, k)
+            sa_shape, sb_shape = (0,), (0,)
+            out_shape, out_stride = (0, m, n), (m * n, n, 1)
+        else:
+            a_shape, b_shape = (0, m, k), (0, n, k)
+            sa_shape, sb_shape = (0, m), (0, n)
+            out_shape, out_stride = (0, m, n), (m * n, n, 1)
+        a = torch.empty(a_shape, device=device, dtype=dtype)
+        b = torch.empty(b_shape, device=device, dtype=dtype).transpose(-2, -1)
+        sa = torch.empty(sa_shape, device=device, dtype=torch.float32)
+        sb = torch.empty(sb_shape, device=device, dtype=torch.float32)
+        offs = (
+            None
+            if layout == "batched"
+            else torch.empty(0, device=device, dtype=torch.int32)
         )
+        expected = torch.empty_strided(
+            out_shape, out_stride, device=device, dtype=torch.bfloat16
+        )
+        compiled = torch.compile(
+            torch._scaled_grouped_mm, fullgraph=True, dynamic=False
+        )
+        with (
+            config.patch(
+                force_disable_caches=True,
+                max_autotune_gemm=True,
+                max_autotune_gemm_backends=backends,
+            ),
+            patch("torch._inductor.kernel.mm_grouped.early_config_prune") as prune,
+            patch("torch._inductor.kernel.mm_grouped.create_offsets") as generate,
+            patch(
+                "torch._inductor.kernel.mm_grouped.autotune_select_algorithm"
+            ) as select,
+        ):
+            actual, code = run_and_get_code(
+                compiled, a, b, sa, sb, offs=offs, out_dtype=torch.bfloat16
+            )
+        prune.assert_not_called()
+        generate.assert_not_called()
+        select.assert_not_called()
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual.stride(), expected.stride())
+        self.assertNotRegex(
+            "\n".join(code),
+            r"(?:torch\.ops\.aten\._scaled_grouped_mm\.default|"
+            r"extern_kernels\._scaled_grouped_mm)\(",
+        )
+        self.assertNotIn("triton_tem_fused", "\n".join(code))
+
+    @onlyCUDA
+    @parametrize("layout", ["ragged_m", "ragged_n"])
+    @dtypes(torch.float8_e4m3fn)
+    def test_scaled_zero_groups_nonempty_falls_back(self, device, dtype, layout):
+        from torch._inductor import config
+        from torch._inductor.exc import InductorError
+        from torch._inductor.graph import GraphLowering
+
+        m, n, k = 16, 32, 64
+        if layout == "ragged_m":
+            a_shape, b_shape = (m, k), (0, n, k)
+            sa_shape, sb_shape = (m,), (0, n)
+        else:
+            a_shape, b_shape = (0, m, k), (n, k)
+            sa_shape, sb_shape = (0, m), (n,)
+        a = torch.empty(a_shape, device=device, dtype=dtype)
+        b = torch.empty(b_shape, device=device, dtype=dtype).transpose(-2, -1)
+        sa = torch.empty(sa_shape, device=device, dtype=torch.float32)
+        sb = torch.empty(sb_shape, device=device, dtype=torch.float32)
+        offs = torch.empty(0, device=device, dtype=torch.int32)
+        codes = []
+
+        def capture(code):
+            codes.append(code)
+            raise RuntimeError("GroupedMMCodeCaptured")
+
+        compiled = torch.compile(
+            torch._scaled_grouped_mm, fullgraph=True, dynamic=False
+        )
+        with (
+            config.patch(force_disable_caches=True, max_autotune_gemm=True),
+            patch.object(GraphLowering, "save_output_code", capture),
+            self.assertRaisesRegex(InductorError, "GroupedMMCodeCaptured"),
+        ):
+            compiled(a, b, sa, sb, offs=offs, out_dtype=torch.bfloat16)
+        self.assertRegex(
+            "\n".join(codes),
+            r"(?:torch\.ops\.aten\._scaled_grouped_mm\.default|"
+            r"extern_kernels\._scaled_grouped_mm)\(",
+        )
+        self.assertNotIn("triton_tem_fused", "\n".join(codes))
 
     @onlyCUDA
     @parametrize("triton_only", [False, True])
