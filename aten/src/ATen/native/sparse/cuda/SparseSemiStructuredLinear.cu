@@ -644,6 +644,14 @@ Tensor _sparse_semi_structured_linear(
     TORCH_CHECK(is_sm8x,
                 "_sparse_semi_structured_linear: Supported only on GPUs with "
                 "compute capability 8.x");
+#if defined(USE_PPU)
+    // PPU 890 (sm_89): the compiler rejects the mma.sp instruction emitted
+    // by the semi-structured sparse kernels; reject at the linear entry
+    // before any kernel launch (a launch would destroy the context).
+    TORCH_CHECK(!(dprops->major == 8 && dprops->minor == 9),
+                "_sparse_semi_structured_linear: semi-structured sparse linear "
+                "is not supported on PPU 890 (sm_89): compiler rejects mma.sp");
+#endif
 
     // Validate datatypes of input tensors.
     TORCH_CHECK(tensor_a.dtype() == at::kChar ||
