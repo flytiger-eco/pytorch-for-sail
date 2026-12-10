@@ -411,6 +411,33 @@ class SharedReadCatGuardTests(TestCase):
         self.assertEqual(code.count("tl.store("), 2 if admitted else 1)
 
     @requires_gpu_and_triton
+    @parametrize("width", [1024, 1025, 1057])
+    @parametrize("target", [torch.float16, torch.bfloat16, torch.float64])
+    @parametrize("padding", [False, True])
+    def test_terminal_cast_padding(self, device, width, target, padding):
+        def fn(x):
+            return torch.cat((x + 1, x * 2), -1).to(target)
+
+        args = (T(17, width, device=device),)
+        with config.patch(comprehensive_padding=padding):
+            actual, code, kernels = self.compile_cat(fn, args)
+            with patch.object(
+                self.shared_read_cat, "_cat_inputs_share_read", return_value=False
+            ):
+                expected, reference_code, reference_kernels = self.compile_cat(fn, args)
+        self.assert_same_bits(actual, expected)
+        self.assert_same_bits(actual, fn(*args))
+        self.assertEqual(actual.stride(), (2 * width, 1))
+        self.assertEqual(kernels, 1)
+        self.assertEqual(reference_kernels, 1)
+        self.assertEqual(code.count("def triton_"), 1)
+        self.assertEqual(code.count(".run("), 1)
+        self.assertEqual(code.count("empty_strided_cuda("), 1)
+        self.assertEqual(reference_code.count("empty_strided_cuda("), 1)
+        self.assertEqual(code.count("tl.store("), 2)
+        self.assertEqual(reference_code.count("tl.store("), 1)
+
+    @requires_gpu_and_triton
     @parametrize("target", [torch.complex64, torch.complex128])
     def test_complex_fallback(self, device, target):
         def fn(x):

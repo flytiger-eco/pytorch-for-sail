@@ -231,9 +231,7 @@ def try_pushdown_terminal_cast(x: TensorBox, dtype: torch.dtype) -> TensorBox | 
         from .lowering import to_dtype
 
         converted = [to_dtype(inp, dtype, copy=True) for inp in pending.inputs]
-        with (
-            V.set_current_node(pending.node),
-            V.graph.set_current_node(pending.node),
-        ):
+        # Keep the cast's dislike_padding while supplying the cat's input metadata.
+        with V.graph.set_current_node(pending.node):
             return _create_shared_read_cat(converted, pending.dim)
     return None
