@@ -724,6 +724,91 @@ class SharedReadCatTests(TestCase):
         )
 
 
+class SharedReadCatTilingTests(TestCase):
+    compile_cat = SharedReadCatTests.compile_cat
+    assert_same_bits = SharedReadCatTests.assert_same_bits
+
+    @requires_gpu_and_triton
+    @parametrize("shape", [(32, 64, 128), (16, 32, 64)])
+    @parametrize("layout", ["mismatched", "matching", "contiguous", "one_permuted"])
+    @parametrize("target", [None, torch.float16, torch.bfloat16, torch.float64])
+    def test_producer_read_patterns(self, device, shape, layout, target):
+        if not is_ppu_sm89(torch.device(device)):
+            self.skipTest("Shared-read cat optimization requires PPU SM89")
+        from torch._inductor import ppu_shared_read_cat
+        from torch._inductor.graph import GraphLowering
+
+        self.shared_read_cat = ppu_shared_read_cat
+        a, b, c = shape
+        y_shape = shape if layout == "contiguous" else (b, c, a)
+        z_shape = (
+            (b, c, a) if layout == "matching"
+            else (a, c, b) if layout == "mismatched"
+            else shape
+        )
+        args = (
+            T(*shape, device=device),
+            T(*y_shape, device=device),
+            T(*z_shape, device=device),
+        )
+        self.assertTrue(all(arg.is_contiguous() for arg in args))
+
+        def fn(x, y, z):
+            y_view = y if layout == "contiguous" else y.permute(2, 0, 1)
+            z_view = (
+                z.permute(2, 0, 1) if layout == "matching"
+                else z.permute(0, 2, 1) if layout == "mismatched"
+                else z
+            )
+            result = torch.cat((x + y_view, x + z_view), 0)
+            return result if target is None else result.to(target)
+
+        decisions, graphs = [], []
+        original_check = ppu_shared_read_cat._cat_inputs_share_read
+        original_init = GraphLowering.__init__
+
+        def record_check(inputs):
+            result = original_check(inputs)
+            decisions.append(result)
+            return result
+
+        def record_init(graph, *args, **kwargs):
+            original_init(graph, *args, **kwargs)
+            self.assertFalse(hasattr(graph, "no_fuse_with_reduction"))
+            self.assertFalse(hasattr(graph, "pending_shared_read_cats"))
+            graphs.append(graph)
+
+        with (
+            torch.no_grad(),
+            config.patch({"triton.tiling_prevents_pointwise_fusion": True}),
+        ):
+            with (
+                patch.object(ppu_shared_read_cat, "_cat_inputs_share_read", record_check),
+                patch.object(GraphLowering, "__init__", record_init),
+            ):
+                actual, code, kernels = self.compile_cat(fn, args)
+            with patch.object(ppu_shared_read_cat, "_cat_inputs_share_read", return_value=False):
+                expected, old_code, old_kernels = self.compile_cat(fn, args)
+            eager = fn(*args)
+        admitted = layout in ("matching", "contiguous")
+        self.assertTrue(decisions)
+        self.assertEqual(decisions, [admitted] * len(decisions))
+        self.assert_same_bits(actual, expected)
+        self.assert_same_bits(actual, eager)
+        self.assertEqual(kernels, 1)
+        self.assertEqual(old_kernels, 1)
+        self.assertEqual(code.count("tl.store("), 2 if admitted else 1)
+        self.assertEqual(old_code.count("tl.store("), 1)
+        self.assertTrue(graphs)
+        for graph in graphs:
+            self.assertFalse(getattr(graph, "pending_shared_read_cats", None))
+            self.assertEqual(hasattr(graph, "no_fuse_with_reduction"), admitted)
+            self.assertEqual(
+                hasattr(graph, "pending_shared_read_cats"),
+                admitted and target is not None,
+            )
+
+
 @contextmanager
 def ppu_version(value):
     with patch.dict(torch.version.__dict__):
@@ -748,6 +833,60 @@ def forbid_shared_read_cat_import():
 
 
 class SharedReadCatAdmissionTests(TestCase):
+    @parametrize("case,expected", [
+        ("contiguous", True), ("matching", True), ("offsets", True),
+        ("mismatch", False), ("one_permuted", False),
+        ("broadcast_matching", True), ("broadcast_mismatch", False),
+        ("multiple_patterns", False), ("indirect", False), ("star", False),
+    ])
+    def test_read_pattern_compatibility(self, case, expected):
+        import sympy
+
+        from torch._inductor import ppu_shared_read_cat
+        from torch._inductor.dependencies import MemoryDep, StarDep
+        from torch._inductor.sizevars import SizeVarAllocator
+        from torch.utils._ordered_set import OrderedSet
+
+        variables = sympy.symbols("d0:3", integer=True)
+        d0, d1, d2 = variables
+        size = tuple(map(sympy.Integer, (32, 64, 128)))
+        numel = sympy.Integer(32 * 64 * 128)
+        common = MemoryDep("x", 8192 * d0 + 128 * d1 + d2, variables, size)
+        permuted = MemoryDep("y", d0 + 2048 * d1 + 32 * d2, variables, size)
+        other = MemoryDep("z", 8192 * d0 + d1 + 64 * d2, variables, size)
+        first, second = OrderedSet([common]), OrderedSet([common])
+        if case in ("matching", "offsets"):
+            first.add(permuted)
+            second.add(permuted.rename({"y": "z"}))
+            if case == "offsets":
+                first.add(MemoryDep("y", permuted.index + numel, variables, size))
+        elif case == "mismatch":
+            first.add(permuted)
+            second.add(other)
+        elif case == "one_permuted":
+            first.add(permuted)
+        elif case.startswith("broadcast"):
+            first.add(MemoryDep("y", d1, variables[:2], size[:2]))
+            second.add(
+                MemoryDep("z", d1, variables[:2], size[:2])
+                if case == "broadcast_matching" else MemoryDep("z", d2, variables, size)
+            )
+        elif case == "multiple_patterns":
+            first.update([permuted, other])
+            second.update([permuted, other])
+        elif case == "indirect":
+            first.add(MemoryDep("y", sympy.Symbol("indirect0"), variables, size))
+        elif case == "star":
+            first.add(StarDep("y"))
+        graph = SimpleNamespace(sizevars=SizeVarAllocator())
+        with lowering.V.set_graph_handler(graph):
+            self.assertEqual(
+                ppu_shared_read_cat._cat_read_patterns_compatible([first, second], numel),
+                expected,
+            )
+        self.assertFalse(hasattr(graph, "no_fuse_with_reduction"))
+        self.assertFalse(hasattr(graph, "pending_shared_read_cats"))
+
     def test_lazy_state_initialization(self):
         from torch._inductor.graph import GraphLowering
 
@@ -1430,6 +1569,7 @@ class SharedReadCatIsolationTests(TestCase):
 
 
 instantiate_parametrized_tests(SharedReadCatAdmissionTests)
+instantiate_device_type_tests(SharedReadCatTilingTests, globals(), only_for=GPU_TYPE)
 instantiate_device_type_tests(SharedReadCatIsolationTests, globals(), only_for=GPU_TYPE)
 
 

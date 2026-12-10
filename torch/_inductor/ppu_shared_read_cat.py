@@ -6,11 +6,13 @@ import dataclasses
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
+import sympy
+
 import torch
 from torch.utils._ordered_set import OrderedSet
 
 from . import config, ir
-from .dependencies import MemoryDep
+from .dependencies import Dep, MemoryDep
 from .ir import is_triton, TensorBox
 from .utils import sympy_product
 from .virtualized import V
@@ -100,6 +102,31 @@ def _create_shared_read_cat(inputs: Sequence[TensorBox], dim: int) -> TensorBox:
     return result
 
 
+def _cat_read_patterns_compatible(
+    reads: Sequence[OrderedSet[Dep]], numel: sympy.Expr
+) -> bool:
+    patterns = []
+    for producer_reads in reads:
+        producer_patterns = set()
+        for dep in producer_reads:
+            if not isinstance(dep, MemoryDep) or dep.is_indirect():
+                return False
+            if dep.is_scalar():
+                continue
+            index = V.graph.sizevars.simplify(dep.index - dep.get_offset())
+            relative_dep = MemoryDep("", index, dep.var_names, dep.size)
+            normalized = relative_dep.normalize()
+            if normalized.is_contiguous() and V.graph.sizevars.statically_known_equals(
+                dep.get_numel(), numel
+            ):
+                continue
+            producer_patterns.add(relative_dep)
+        if len(producer_patterns) > 1:
+            return False
+        patterns.append(producer_patterns)
+    return patterns[0] == patterns[1]
+
+
 def _cat_inputs_share_read(inputs: Sequence[TensorBox]) -> bool:
     """Check whether two same-shape pointwise outputs can reuse elementwise reads via horizontal fusion."""
     if len(inputs) != 2 or config.max_fusion_size < 2 or not is_triton(inputs[0]):
@@ -165,6 +192,8 @@ def _cat_inputs_share_read(inputs: Sequence[TensorBox]) -> bool:
         and V.graph.sizevars.statically_known_equals(dep.get_numel(), sympy_product(size))
         for dep in common_reads
     ):
+        return False
+    if not _cat_read_patterns_compatible(reads, sympy_product(size)):
         return False
     # Use the scheduler's byte score and threshold before committing to two producers.
     shared_data_score = sum(V.graph.get_dep_size_hint(dep) for dep in common_reads)
