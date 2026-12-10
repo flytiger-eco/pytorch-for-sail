@@ -3027,6 +3027,14 @@ def get_cloned_parameter_buffer_name(name: str) -> str:
     return name + "__original__"
 
 
+def is_ppu_sm89(device: Optional[torch.device]) -> bool:
+    return bool(getattr(torch.version, "ppu", None)) and (
+        device is not None
+        and device.type == "cuda"
+        and torch.cuda.get_device_capability(device) == (8, 9)
+    )
+
+
 def is_gpu(device: Optional[str]) -> bool:
     return device in GPU_TYPES
 

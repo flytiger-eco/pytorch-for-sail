@@ -92,7 +92,6 @@ from .lowering import (
     make_fallback,
     maybe_layout_constraints,
     needs_realized_inputs,
-    PendingSharedReadCat,
     require_contiguous,
     tag_to_layout_constraint,
     unsupported_output_tensor,
@@ -107,6 +106,7 @@ from .utils import (
     get_donated_idxs,
     get_sympy_Expr_dtype,
     GraphPartitionMap,
+    is_ppu_sm89,
     is_same_tensor,
     maybe_get_suppress_shape_guards_ctx,
     normalize_name,
@@ -511,8 +511,6 @@ class GraphLowering(torch.fx.Interpreter):
         # kernels.
         self.unaligned_buffers: OrderedSet[str] = OrderedSet()
         self.no_fuse_buffer_names: OrderedSet[str] = OrderedSet()
-        self.no_fuse_with_reduction: OrderedSet[str] = OrderedSet()
-        self.pending_shared_read_cats: dict[Node, PendingSharedReadCat] = {}
 
         self.low_precision_codegen_ops: OrderedSet[str] = OrderedSet()
         # more aggressive prologue fusion
@@ -1734,8 +1732,12 @@ class GraphLowering(torch.fx.Interpreter):
                 debug("")
                 result = super().run_node(n)
 
-            # The cast may fall back; never keep a deferred cat record after consumption.
-            self.pending_shared_read_cats.pop(n, None)
+            if is_ppu_sm89(
+                result.get_device() if isinstance(result, TensorBox) else None
+            ):
+                from .ppu_shared_read_cat import clear_pending_cat
+
+                clear_pending_cat(self, n)
 
             # require the same stride order for dense outputs,
             # 1. user-land view() will not throw because inductor
@@ -1900,10 +1902,13 @@ class GraphLowering(torch.fx.Interpreter):
                 # TODO(jansel): introduce a store vs inline choice
                 result.mark_reuse(len(n.users))
 
-            pending_shared_read_cat = any(
-                pending.result is result
-                for pending in self.pending_shared_read_cats.values()
-            )
+            pending_shared_read_cat = False
+            if is_ppu_sm89(
+                result.get_device() if isinstance(result, TensorBox) else None
+            ):
+                from .ppu_shared_read_cat import is_pending_shared_read_cat
+
+                pending_shared_read_cat = is_pending_shared_read_cat(self, n, result)
 
             # Materialize when an IRNode accumulates too many reads.
             # A pending shared-read cat is only a short-lived placeholder whose producers

@@ -77,6 +77,7 @@ from .utils import (
     is_collective,
     is_cudagraph_unsafe_op,
     is_gpu,
+    is_ppu_sm89,
     is_multi_outputs_template,
     is_output_of_multi_outputs_template,
     is_wait,
@@ -4953,12 +4954,11 @@ class Scheduler:
         if node1 is node2:
             return False
 
-        if (node1.is_reduction() or node2.is_reduction()) and (
-            (node1.get_buffer_names() | node2.get_buffer_names())
-            & V.graph.no_fuse_with_reduction
-        ):
-            WhyNoFuse(node1, node2)("shared-read cat preserves independent reduction")
-            return False
+        if is_ppu_sm89(node1.get_device()):
+            from .ppu_shared_read_cat import can_fuse_with_reduction
+
+            if not can_fuse_with_reduction(node1, node2):
+                return False
 
         if isinstance(node1, FusedMixOrderReductions):
             return node1.can_fuse_with(node2)
