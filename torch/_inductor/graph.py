@@ -1944,7 +1944,11 @@ class GraphLowering(torch.fx.Interpreter):
                 result = super().run_node(n)
 
             # The cast may fall back; never keep a deferred cat record after consumption.
-            if getattr(torch.version, "ppu", None) and self.pending_shared_read_cats:
+            if (
+                self.pending_shared_read_cats
+                and isinstance(result, TensorBox)
+                and is_ppu_sm89(result.get_device())
+            ):
                 self.pending_shared_read_cats.pop(n, None)
 
             # require the same stride order for dense outputs,
@@ -2128,20 +2132,17 @@ class GraphLowering(torch.fx.Interpreter):
                 # TODO(jansel): introduce a store vs inline choice
                 result.mark_reuse(len(n.users))
 
-            pending_cat = (
-                self.pending_shared_read_cats.get(next(iter(n.users)))
-                if (
-                    getattr(torch.version, "ppu", None)
-                    and self.pending_shared_read_cats
-                    and len(n.users) == 1
-                    and isinstance(result, TensorBox)
-                    and is_ppu_sm89(result.get_device())
+            pending_shared_read_cat = False
+            if (
+                self.pending_shared_read_cats
+                and len(n.users) == 1
+                and isinstance(result, TensorBox)
+                and is_ppu_sm89(result.get_device())
+            ):
+                pending_cat = self.pending_shared_read_cats.get(next(iter(n.users)))
+                pending_shared_read_cat = (
+                    pending_cat is not None and pending_cat.result is result
                 )
-                else None
-            )
-            pending_shared_read_cat = (
-                pending_cat is not None and pending_cat.result is result
-            )
 
             # Materialize when an IRNode accumulates too many reads.
             # A pending shared-read cat is only a short-lived placeholder whose producers

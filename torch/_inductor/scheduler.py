@@ -7377,10 +7377,9 @@ class Scheduler:
             return False
 
         if (
-            getattr(torch.version, "ppu", None)
+            is_ppu_sm89(node1.get_device())
             and V.graph.no_fuse_with_reduction
             and (node1.is_reduction() or node2.is_reduction())
-            and is_ppu_sm89(node1.get_device())
             and (
                 (node1.get_buffer_names() | node2.get_buffer_names())
                 & V.graph.no_fuse_with_reduction

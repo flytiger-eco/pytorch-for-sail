@@ -1,4 +1,7 @@
 # Owner(s): ["module: inductor"]
+import ast
+import inspect
+import textwrap
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -688,6 +691,169 @@ def ppu_version(value):
 
 
 class SharedReadCatAdmissionTests(TestCase):
+    @parametrize("target", ["graph", "cast"])
+    def test_pending_operations_have_outer_gate(self, target):
+        from torch._inductor.graph import GraphLowering
+
+        function = {
+            "graph": GraphLowering.run_node,
+            "cast": lowering._convert_element_type,
+        }[target]
+        tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
+        parents = {
+            child: parent
+            for parent in ast.walk(tree)
+            for child in ast.iter_child_nodes(parent)
+        }
+
+        def has_outer_gate(node):
+            while node in parents:
+                parent = parents[node]
+                if isinstance(parent, ast.If) and node in parent.body:
+                    for call in ast.walk(parent.test):
+                        if not isinstance(call, ast.Call) or not isinstance(
+                            call.func, ast.Name
+                        ):
+                            continue
+                        if call.func.id == "is_ppu_sm89":
+                            return True
+                node = parent
+            return False
+
+        operations = [
+            node
+            for node in ast.walk(tree)
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("get", "pop")
+                and isinstance(node.func.value, ast.Attribute)
+                and node.func.value.attr == "pending_shared_read_cats"
+            ) or (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id in ("pending", "pending_cat")
+                and node.attr == "result"
+            ) or (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "_create_shared_read_cat"
+            )
+        ]
+        self.assertTrue(operations)
+        for node in operations:
+            with self.subTest(operation=ast.unparse(node)):
+                self.assertTrue(has_outer_gate(node))
+
+    @parametrize("target", ["graph", "cast", "scheduler"])
+    def test_optimization_gates_use_sm89(self, target):
+        from torch._inductor.graph import GraphLowering
+        from torch._inductor.scheduler import Scheduler
+
+        function = {
+            "graph": GraphLowering.run_node,
+            "cast": lowering._convert_element_type,
+            "scheduler": Scheduler._can_fuse,
+        }[target]
+        tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+        self.assertTrue(
+            any(isinstance(call.func, ast.Name) and call.func.id == "is_ppu_sm89"
+                for call in calls)
+        )
+        for call in calls:
+            if (
+                isinstance(call.func, ast.Name)
+                and call.func.id == "getattr"
+                and len(call.args) > 1
+                and ast.unparse(call.args[0]) == "torch.version"
+                and isinstance(call.args[1], ast.Constant)
+            ):
+                self.assertNotEqual(call.args[1].value, "ppu")
+
+    @parametrize("ppu,device,capability,enabled", [
+        ("missing", "cuda:1", (8, 9), False),
+        (None, "cuda:1", (8, 9), False),
+        (False, "cuda:1", (8, 9), False),
+        ("test-ppu", "cuda:1", (8, 0), False),
+        ("test-ppu", "cuda:1", (8, 6), False),
+        ("test-ppu", "cuda:1", (8, 9), True),
+        ("test-ppu", "cuda:1", (9, 0), False),
+        ("test-ppu", "cuda:1", (10, 0), False),
+        ("test-ppu", "cpu", (8, 9), False),
+        ("test-ppu", None, (8, 9), False),
+    ])
+    def test_graph_cleanup_gate(self, ppu, device, capability, enabled):
+        from torch._inductor.graph import GraphLowering
+
+        tree = ast.parse(textwrap.dedent(inspect.getsource(GraphLowering.run_node)))
+        cleanup = next(
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If) and any(
+                isinstance(statement, ast.Expr)
+                and isinstance(statement.value, ast.Call)
+                and isinstance(statement.value.func, ast.Attribute)
+                and statement.value.func.attr == "pop"
+                and isinstance(statement.value.func.value, ast.Attribute)
+                and statement.value.func.value.attr == "pending_shared_read_cats"
+                for statement in node.body
+            )
+        )
+        device = torch.device(device) if device is not None else None
+        result = (
+            lowering.TensorBox.create(
+                lowering.ir.InputBuffer(
+                    name="input",
+                    layout=lowering.ir.FixedLayout(device, torch.float32, [32], [1]),
+                )
+            ) if device is not None else None
+        )
+        node = object()
+        record = object()
+        records = {node: record}
+        namespace = {
+            "self": SimpleNamespace(pending_shared_read_cats=records),
+            "n": node,
+            "result": result,
+            "TensorBox": lowering.TensorBox,
+            "is_ppu_sm89": is_ppu_sm89,
+            "torch": torch,
+        }
+        with ppu_version(ppu), patch.object(
+            torch.cuda, "get_device_capability", return_value=capability
+        ) as query:
+            exec(compile(ast.Module(body=[cleanup], type_ignores=[]),
+                         "<graph pending cleanup>", "exec"), namespace)
+        self.assertEqual(records, {} if enabled else {node: record})
+        if ppu == "test-ppu" and device is not None and device.type == "cuda":
+            query.assert_called_once_with(device)
+        else:
+            query.assert_not_called()
+
+    @parametrize("ppu", ["missing", None, False])
+    def test_non_ppu_complex_cast_keeps_original_fallback(self, ppu):
+        x = lowering.TensorBox.create(
+            lowering.ir.InputBuffer(
+                name="input",
+                layout=lowering.ir.FixedLayout(
+                    torch.device("cpu"), torch.complex64, [32], [1]
+                ),
+            )
+        )
+        with (
+            ppu_version(ppu),
+            lowering.V.set_graph_handler(SimpleNamespace()),
+            patch.object(lowering, "config", SimpleNamespace()),
+            patch.object(lowering, "empty_like", return_value=x) as empty,
+            patch.object(lowering.ir.InplaceCopyFallback, "create") as copy,
+            patch.object(lowering, "to_dtype") as convert,
+        ):
+            result = lowering._convert_element_type(x, torch.float32)
+        self.assertIs(result, x)
+        empty.assert_called_once_with(x, dtype=torch.float32)
+        copy.assert_called_once_with(x, x)
+        convert.assert_not_called()
+
     @parametrize("ppu", ["missing", None, False, "test-ppu"])
     @parametrize("capability", [(8, 0), (8, 6), (8, 9), (9, 0), (10, 0)])
     def test_device_gate(self, ppu, capability):
@@ -747,7 +913,8 @@ class SharedReadCatAdmissionTests(TestCase):
         ("test-ppu", (8, 0)), ("test-ppu", (8, 6)),
         ("test-ppu", (9, 0)), ("test-ppu", (10, 0)),
     ])
-    def test_disabled_cast_preserves_pending_state(self, ppu, capability):
+    @parametrize("with_state", [False, True])
+    def test_disabled_cast_preserves_pending_state(self, ppu, capability, with_state):
         x = lowering.TensorBox.create(
             lowering.ir.InputBuffer(
                 name="input",
@@ -755,10 +922,15 @@ class SharedReadCatAdmissionTests(TestCase):
             )
         )
         pending = Mock(spec=dict)
-        graph = SimpleNamespace(pending_shared_read_cats=pending)
+        graph = (
+            SimpleNamespace(pending_shared_read_cats=pending)
+            if with_state else SimpleNamespace()
+        )
         with (
             ppu_version(ppu),
-            patch.object(torch.cuda, "get_device_capability", return_value=capability),
+            patch.object(
+                torch.cuda, "get_device_capability", return_value=capability
+            ) as query,
             lowering.V.set_graph_handler(graph),
             patch.object(lowering, "to_dtype", return_value=x) as convert,
             patch.object(lowering, "_create_shared_read_cat") as create,
@@ -767,6 +939,10 @@ class SharedReadCatAdmissionTests(TestCase):
         self.assertIs(result, convert.return_value)
         pending.pop.assert_not_called()
         create.assert_not_called()
+        if ppu == "test-ppu":
+            query.assert_called_once_with(x.get_device())
+        else:
+            query.assert_not_called()
 
     @parametrize("ppu,capability,enabled", [
         ("missing", (8, 9), False), (None, (8, 9), False),
@@ -786,10 +962,15 @@ class SharedReadCatAdmissionTests(TestCase):
         nodes[1].is_reduction.return_value = True
         scheduler = Mock(spec=Scheduler)
         scheduler._has_multi_stream_nodes.side_effect = RuntimeError("baseline reached")
-        graph = SimpleNamespace(no_fuse_with_reduction=OrderedSet(["cat_buffer"]))
+        graph = (
+            SimpleNamespace(no_fuse_with_reduction=OrderedSet(["cat_buffer"]))
+            if enabled else SimpleNamespace()
+        )
         with (
             ppu_version(ppu),
-            patch.object(torch.cuda, "get_device_capability", return_value=capability),
+            patch.object(
+                torch.cuda, "get_device_capability", return_value=capability
+            ) as query,
             lowering.V.set_graph_handler(graph),
         ):
             if enabled:
@@ -798,6 +979,10 @@ class SharedReadCatAdmissionTests(TestCase):
             else:
                 with self.assertRaisesRegex(RuntimeError, "baseline reached"):
                     Scheduler._can_fuse(scheduler, *nodes)
+        if ppu == "test-ppu":
+            query.assert_called_once_with(nodes[0].get_device())
+        else:
+            query.assert_not_called()
 
 
 class SharedReadCatIsolationTests(TestCase):
