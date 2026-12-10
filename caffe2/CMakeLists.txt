@@ -564,16 +564,10 @@ endif()
 #   append_filelist("libtorch_nativert_cuda_sources" Caffe2_HIP_SRCS)
 # endif()
 if(USE_PPU)
-  set(PPU_OPTION "-O3 -std=c++17 -U__CUDA_NO_HALF_OPERATORS__ -U__CUDA_NO_HALF_CONVERSIONS__ -U__CUDA_NO_HALF2_OPERATORS__ -U__CUDA_NO_BFLOAT16_CONVERSIONS__ -mllvm -ppu-max-vreg-count=255 -mllvm -ppu-sink-matrix-addr=true -mllvm -ppu-max-alloca-byte-size=320 -mllvm -ppu-sink-async-addr=true -mllvm -ppu-sink-load-addr=true -mllvm -ppu-sink-store-addr=true -mllvm -ppu-alloca-half-ldst-simplify=true --expt-relaxed-constexpr --expt-extended-lambda --use_fast_math -DUSE_PPU -DUSE_AIU")
-  if(USE_FLASH_ATTENTION)
-    set(PPU_FLASH_ATTENTION_CU_DIR "third_party/flash-attention/csrc/flash_attn/src")
-    # flash_attention sources
-    file(GLOB PPU_FA_KERNELS ${PROJECT_SOURCE_DIR}/${PPU_FLASH_ATTENTION_CU_DIR}/*.cu)
-    # disable hdim224 compilation
-    file(GLOB PPU_HDIM224_KERNELS ${PROJECT_SOURCE_DIR}/${PPU_FLASH_ATTENTION_CU_DIR}/*hdim224*.cu)
-    list(REMOVE_ITEM PPU_FA_KERNELS ${PPU_HDIM224_KERNELS})
-    set_source_files_properties(${PPU_FA_KERNELS} PROPERTIES COMPILE_FLAGS ${PPU_OPTION})
-  endif()
+  # PPU: the FA per-file PPU_OPTION flags (incl. the hdim224 exclusion)
+  # migrated to cmake/ppu_flash_attention.cmake, which builds the FA
+  # kernels + flash_api.cpp as libflash_attention_ppu.so.  The mem_eff
+  # kernels below still compile inside torch_cuda and keep their flag.
   if(USE_MEM_EFF_ATTENTION)
     set_source_files_properties(${PPU_MEM_EFF_ATTENTION_CUDA_SOURCES} PROPERTIES COMPILE_FLAGS "--use_fast_math")
     message(STATUS "PPU_MEM_EFF_ATTENTION_CUDA_SOURCES: ${PPU_MEM_EFF_ATTENTION_CUDA_SOURCES}")
@@ -2057,4 +2051,13 @@ endif()
 # cmake/flex_flash_attention.cmake. No-op when the submodule is absent.
 if(USE_PPU)
   include(${PROJECT_SOURCE_DIR}/cmake/flex_flash_attention.cmake)
+endif()
+
+# PPU modification: FA v2.7.2 kernels + flash_api.cpp as the standalone
+# libflash_attention_ppu.so direct-linked into torch_cuda; see Note
+# [Flash Attention PPU shared library] in cmake/ppu_flash_attention.cmake.
+# No-op unless USE_FLASH_ATTENTION.  Included here (after the aten
+# subdirectory) so the ATen codegen targets it depends on already exist.
+if(USE_PPU)
+  include(${PROJECT_SOURCE_DIR}/cmake/ppu_flash_attention.cmake)
 endif()
