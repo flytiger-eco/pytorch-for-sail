@@ -37,7 +37,9 @@ class TestPPUElementwiseLauncher(TestCase):
         self.root = Path(temporary.name)
         self.log = self.root / "events.jsonl"
         self.env = os.environ.copy()
-        for name in ("CCACHE_PREFIX", "CCACHE_EXTRAFILES", "PPU_ELEMENTWISE_CACHE_MISS"):
+        for name in ("CCACHE_PREFIX", "CCACHE_EXTRAFILES", "CCACHE_DEPEND",
+                     "PPU_ELEMENTWISE_CACHE_MISS", "PPU_TEST_COMPILER_EXIT",
+                     "PPU_TEST_DUPLICATE_DEPENDENCIES"):
             self.env.pop(name, None)
         self.env["TMPDIR"] = str(self.root)
         self.env["PPU_TEST_EVENTS"] = str(self.log)
@@ -45,6 +47,7 @@ class TestPPUElementwiseLauncher(TestCase):
 import json
 import os
 from pathlib import Path
+import shlex
 import sys
 
 name = Path(sys.argv[0]).name
@@ -64,11 +67,25 @@ if name == "nvcc":
         sys.exit(status)
     if "--dryrun" in args:
         root = Path(sys.argv[0]).parent
+        definitions = [arg for arg in args if arg.startswith("-D")]
+        dependencies = any(arg in args for arg in ("-MD", "-MMD", "--generate-dependencies-with-compile"))
+        shared = root / "shared dependency.d"
+        destination = args[args.index("-MF") + 1] if "-MF" in args else str(root / "merged.d")
         for cpu in ("ppu001", "ppu0015"):
-            print(f'#$ "{root / "stage"}" -fcuda-is-device -target-cpu {cpu} '
-                  '-ppu-arch-list ppu001,ppu0015')
-        print(f'#$ "{root / "stage"}" -split-host-code')
-        print(f'#$ "{root / "hgfatbinary"}"')
+            command = [str(root / "stage"), *definitions, "-fcuda-is-device",
+                       "-target-cpu", cpu, "-ppu-arch-list", "ppu001,ppu0015"]
+            if dependencies:
+                command.extend(["-MF", str(shared)])
+            print("#$ " + shlex.join(command))
+        print("#$ " + shlex.join([str(root / "stage"), "-split-host-code"]))
+        print("#$ " + shlex.join([str(root / "hgfatbinary")]))
+        if dependencies:
+            print("#$ -- Merge Dependencies -- " + shlex.join([str(shared), str(shared)])
+                  + " --> " + shlex.quote(destination))
+if name == "stage" and "-MF" in args:
+    cpu = args[args.index("-target-cpu") + 1]
+    header = "same.h" if os.environ.get("PPU_TEST_DUPLICATE_DEPENDENCIES") else f"only_{cpu}.h"
+    Path(args[args.index("-MF") + 1]).write_text(f"final.o: common.h {header}\n")
 '''
         for name in ("nvcc", "ccache", "sccache", "stage", "hgfatbinary"):
             path = self.root / name
@@ -119,10 +136,21 @@ if name == "nvcc":
             self.assertFalse(any(event["name"] == "stage" for event in events))
         else:
             self.assertIn("--dryrun", compilers[0]["args"])
+            self.assertEqual(compilers[0]["args"][:len(args)], args)
             self.assertEqual(len(cached), int(wrapper == "ccache" and dependencies))
             devices = [event for event in events if "-fcuda-is-device" in event["args"]]
             self.assertEqual(len(devices), 2)
-            self.assertEqual(devices[1]["args"][-1], "ppu0015")
+            for device, cpu, arch_list in zip(
+                devices, ("ppu001", "ppu0015"), ("ppu001,ppu0015", "ppu0015")
+            ):
+                stage = device["args"]
+                self.assertEqual([arg for arg in stage if arg.startswith("-D")],
+                                 ["-DPPU_VALUE=a;b"])
+                self.assertNotIn("b", stage)
+                for flag, value in (("-target-cpu", cpu), ("-ppu-arch-list", arch_list)):
+                    self.assertIn(flag, stage)
+                    index = stage.index(flag)
+                    self.assertEqual(stage[index:index + 2], [flag, value])
             self.assertTrue(any(event["name"] == "hgfatbinary" for event in events))
             if wrapper == "ccache" and dependencies:
                 self.assertEqual(cached[0]["env"]["CCACHE_DEPEND"], "1")
@@ -130,6 +158,33 @@ if name == "nvcc":
             else:
                 self.assertIsNone(compilers[0]["env"]["CCACHE_DEPEND"])
                 self.assertIsNone(compilers[0]["env"]["CCACHE_PREFIX"])
+
+    @parametrize("wrapper", ["", "ccache", "sccache"])
+    @parametrize("architecture", ["dual", "80"])
+    @parametrize("duplicates", [False, True])
+    def test_dependency_merge(self, wrapper, architecture, duplicates):
+        if duplicates:
+            self.env["PPU_TEST_DUPLICATE_DEPENDENCIES"] = "1"
+        destination = self.root / "merged dependency.d"
+        targets = ["80a", "89"] if architecture == "dual" else [architecture]
+        args = ["-c", "fixture.cu", "-MD", "-MF", str(destination)]
+        for target in targets:
+            args.extend(["-gencode", f"arch=compute_{target},code=sm_{target}"])
+        result = self.invoke(wrapper, args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(destination.is_file())
+        merged = destination.read_text()
+        overwritten = (self.root / "shared dependency.d").read_text()
+        expected = ["same.h"] if duplicates else ["only_ppu001.h", "only_ppu0015.h"]
+        for header in expected:
+            self.assertEqual(merged.count(f"final.o: common.h {header}\n"), 1)
+        self.assertEqual(overwritten, f"final.o: common.h {expected[-1]}\n")
+        if not duplicates:
+            self.assertNotIn(expected[0], overwritten)
+        devices = [event for event in self.events() if "-fcuda-is-device" in event["args"]]
+        self.assertEqual(len(devices), 2)
+        depfiles = [event["args"][event["args"].index("-MF") + 1] for event in devices]
+        self.assertEqual(depfiles, [str(self.root / "shared dependency.d")] * 2)
 
     @parametrize("flag", ["--version", "-E", "-M", "--dryrun", "-dlink"])
     def test_sccache_noncompile_passthrough(self, flag):
