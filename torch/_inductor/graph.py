@@ -112,6 +112,7 @@ from .utils import (
     get_donated_idxs,
     get_sympy_Expr_dtype,
     GraphPartitionMap,
+    is_ppu_sm89,
     is_same_tensor,
     maybe_get_suppress_shape_guards_ctx,
     normalize_name,
@@ -1943,7 +1944,8 @@ class GraphLowering(torch.fx.Interpreter):
                 result = super().run_node(n)
 
             # The cast may fall back; never keep a deferred cat record after consumption.
-            self.pending_shared_read_cats.pop(n, None)
+            if getattr(torch.version, "ppu", None) and self.pending_shared_read_cats:
+                self.pending_shared_read_cats.pop(n, None)
 
             # require the same stride order for dense outputs,
             # 1. user-land view() will not throw because inductor
@@ -2128,7 +2130,13 @@ class GraphLowering(torch.fx.Interpreter):
 
             pending_cat = (
                 self.pending_shared_read_cats.get(next(iter(n.users)))
-                if len(n.users) == 1
+                if (
+                    getattr(torch.version, "ppu", None)
+                    and self.pending_shared_read_cats
+                    and len(n.users) == 1
+                    and isinstance(result, TensorBox)
+                    and is_ppu_sm89(result.get_device())
+                )
                 else None
             )
             pending_shared_read_cat = (

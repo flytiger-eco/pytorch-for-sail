@@ -93,6 +93,7 @@ from .utils import (
     is_gpu,
     is_nvidia_sm100_or_later,
     is_pointwise_use,
+    is_ppu_sm89,
     is_triton_fp8_dtype_supported,
     is_view,
     needs_fallback_due_to_atomic_add_limitations,
@@ -1001,7 +1002,13 @@ def _convert_element_type(x: TensorBox, dtype: torch.dtype):
         config.emulate_precision_casts
         and (src_dtype in low_pr_fp or dtype in low_pr_fp)
     )
-    pending = V.graph.pending_shared_read_cats.pop(V.current_node, None)
+    pending = None
+    if (
+        getattr(torch.version, "ppu", None)
+        and V.graph.pending_shared_read_cats
+        and is_ppu_sm89(x.get_device())
+    ):
+        pending = V.graph.pending_shared_read_cats.pop(V.current_node, None)
     if (
         pending is not None
         and pending.result is x
@@ -2209,9 +2216,10 @@ def _cat_terminal_cast(node: torch.fx.Node) -> Optional[torch.fx.Node]:
 def _create_shared_read_cat(inputs: Sequence[TensorBox], dim: int) -> TensorBox:
     result = TensorBox(ir.ConcatKernel.create(inputs, dim))
     # Block fusion with reductions only; do not break read reuse between the two pointwise branches.
-    V.graph.no_fuse_with_reduction.update(
-        inp.get_name() for inp in result.data.data.inputs
-    )
+    if is_ppu_sm89(result.get_device()):
+        V.graph.no_fuse_with_reduction.update(
+            inp.get_name() for inp in result.data.data.inputs
+        )
     return result
 
 
@@ -2470,7 +2478,8 @@ def cat(inputs, dim=0):
         )
 
         if (
-            not has_multi_consumers
+            is_ppu_sm89(inputs[0].get_device())
+            and not has_multi_consumers
             and horizontal_fuse_cat
             and not fusable_reduction
             and _cat_inputs_share_read(inputs)

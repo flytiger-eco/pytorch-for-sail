@@ -1,11 +1,18 @@
 # Owner(s): ["module: inductor"]
-from unittest.mock import patch
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 import torch._inductor.config as config
 from torch._inductor import lowering, metrics
 from torch._inductor.test_case import TestCase as InductorTestCase
-from torch._inductor.utils import run_and_get_code
+from torch._inductor.utils import is_ppu_sm89, run_and_get_code
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+)
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU_AND_TRITON
 from torch.testing._internal.triton_utils import requires_gpu_and_triton
 
@@ -23,6 +30,11 @@ class TestCase(InductorTestCase):
 
 
 class SharedReadCatTests(TestCase):
+    def setUp(self):
+        super().setUp()
+        if not HAS_GPU_AND_TRITON or not is_ppu_sm89(torch.device(DEVICE)):
+            self.skipTest("Shared-read cat optimization requires PPU SM89")
+
     def compile_cat(self, fn, args, *, force_pointwise=False, dynamic=False):
         torch._dynamo.reset()
         metrics.reset()
@@ -665,8 +677,217 @@ class SharedReadCatTests(TestCase):
         )
 
 
+@contextmanager
+def ppu_version(value):
+    with patch.dict(torch.version.__dict__):
+        if value == "missing":
+            torch.version.__dict__.pop("ppu", None)
+        else:
+            torch.version.ppu = value
+        yield
+
+
+class SharedReadCatAdmissionTests(TestCase):
+    @parametrize("ppu", ["missing", None, False, "test-ppu"])
+    @parametrize("capability", [(8, 0), (8, 6), (8, 9), (9, 0), (10, 0)])
+    def test_device_gate(self, ppu, capability):
+        device = torch.device("cuda:1")
+        with ppu_version(ppu), patch.object(
+            torch.cuda, "get_device_capability", return_value=capability
+        ) as query:
+            self.assertEqual(
+                is_ppu_sm89(device), ppu == "test-ppu" and capability == (8, 9)
+            )
+            if ppu == "test-ppu":
+                query.assert_called_once_with(device)
+            else:
+                query.assert_not_called()
+
+    @parametrize("device", [None, "cpu", "xpu", "meta"])
+    @parametrize("backend", ["cpp", "triton"])
+    def test_non_cuda_gate(self, device, backend):
+        device = torch.device(device) if device is not None else None
+        with ppu_version("test-ppu"), config.patch(cpu_backend=backend), patch.object(
+            torch.cuda, "get_device_capability"
+        ) as query:
+            self.assertFalse(is_ppu_sm89(device))
+            query.assert_not_called()
+
+    @parametrize("backend", ["cpp", "triton"])
+    def test_cpu_cat_fallback(self, backend):
+        inputs = [
+            lowering.TensorBox.create(
+                lowering.ir.InputBuffer(
+                    name=f"input_{index}",
+                    layout=lowering.ir.FixedLayout(torch.device("cpu"), torch.float32, [32], [1]),
+                )
+            )
+            for index in range(2)
+        ]
+        graph = Mock()
+        graph.sizevars.statically_known_equals.return_value = False
+        graph.sizevars.shape_env.evaluate_expr.side_effect = int
+        storage = Mock(spec=lowering.ir.StorageBox)
+        with (
+            ppu_version("test-ppu"),
+            config.patch(cpu_backend=backend, force_pointwise_cat=False),
+            lowering.V.set_graph_handler(graph),
+            patch.object(lowering.ir.ConcatKernel, "create", return_value=storage) as create,
+            patch.object(lowering, "_cat_inputs_share_read") as admission,
+            patch.object(torch.cuda, "get_device_capability") as query,
+        ):
+            result = lowering.cat(inputs)
+        self.assertIs(result.data, storage)
+        create.assert_called_once_with(inputs, 0)
+        admission.assert_not_called()
+        query.assert_not_called()
+
+    @parametrize("ppu,capability", [
+        ("missing", (8, 9)), (None, (8, 9)), (False, (8, 9)),
+        ("test-ppu", (8, 0)), ("test-ppu", (8, 6)),
+        ("test-ppu", (9, 0)), ("test-ppu", (10, 0)),
+    ])
+    def test_disabled_cast_preserves_pending_state(self, ppu, capability):
+        x = lowering.TensorBox.create(
+            lowering.ir.InputBuffer(
+                name="input",
+                layout=lowering.ir.FixedLayout(torch.device("cuda:1"), torch.float32, [32], [1]),
+            )
+        )
+        pending = Mock(spec=dict)
+        graph = SimpleNamespace(pending_shared_read_cats=pending)
+        with (
+            ppu_version(ppu),
+            patch.object(torch.cuda, "get_device_capability", return_value=capability),
+            lowering.V.set_graph_handler(graph),
+            patch.object(lowering, "to_dtype", return_value=x) as convert,
+            patch.object(lowering, "_create_shared_read_cat") as create,
+        ):
+            result = lowering._convert_element_type(x, torch.bfloat16)
+        self.assertIs(result, convert.return_value)
+        pending.pop.assert_not_called()
+        create.assert_not_called()
+
+    @parametrize("ppu,capability,enabled", [
+        ("missing", (8, 9), False), (None, (8, 9), False),
+        (False, (8, 9), False), ("test-ppu", (8, 0), False),
+        ("test-ppu", (8, 6), False), ("test-ppu", (8, 9), True),
+        ("test-ppu", (9, 0), False), ("test-ppu", (10, 0), False),
+    ])
+    def test_scheduler_gate(self, ppu, capability, enabled):
+        from torch._inductor.scheduler import BaseSchedulerNode, Scheduler
+        from torch.utils._ordered_set import OrderedSet
+
+        nodes = [Mock(spec=BaseSchedulerNode) for _ in range(2)]
+        for node in nodes:
+            node.get_device.return_value = torch.device("cuda:1")
+            node.get_buffer_names.return_value = OrderedSet(["cat_buffer"])
+        nodes[0].is_reduction.return_value = False
+        nodes[1].is_reduction.return_value = True
+        scheduler = Mock(spec=Scheduler)
+        scheduler._has_multi_stream_nodes.side_effect = RuntimeError("baseline reached")
+        graph = SimpleNamespace(no_fuse_with_reduction=OrderedSet(["cat_buffer"]))
+        with (
+            ppu_version(ppu),
+            patch.object(torch.cuda, "get_device_capability", return_value=capability),
+            lowering.V.set_graph_handler(graph),
+        ):
+            if enabled:
+                self.assertFalse(Scheduler._can_fuse(scheduler, *nodes))
+                scheduler._has_multi_stream_nodes.assert_not_called()
+            else:
+                with self.assertRaisesRegex(RuntimeError, "baseline reached"):
+                    Scheduler._can_fuse(scheduler, *nodes)
+
+
+class SharedReadCatIsolationTests(TestCase):
+    @requires_gpu_and_triton
+    @parametrize("ppu,capability", [
+        ("missing", (8, 9)), (None, (8, 9)), (False, (8, 9)),
+        ("test-ppu", (8, 0)), ("test-ppu", (8, 6)),
+        ("test-ppu", (9, 0)), ("test-ppu", (10, 0)),
+    ])
+    def test_disabled_backend(self, device, ppu, capability):
+        from torch._inductor.graph import GraphLowering
+
+        graphs = []
+        original_init = GraphLowering.__init__
+        original_gate = lowering.is_ppu_sm89
+
+        class PendingRecords(dict):
+            def __init__(self):
+                super().__init__()
+                self.lookups = 0
+                self.pops = 0
+                self.insertions = 0
+
+            def get(self, *args):
+                self.lookups += 1
+                return super().get(*args)
+
+            def pop(self, *args):
+                self.pops += 1
+                return super().pop(*args)
+
+            def __setitem__(self, key, value):
+                self.insertions += 1
+                return super().__setitem__(key, value)
+
+        def record_init(graph, *args, **kwargs):
+            original_init(graph, *args, **kwargs)
+            graph.pending_shared_read_cats = PendingRecords()
+            graphs.append(graph)
+
+        def device_gate(device):
+            # Mock only the admission query, not Triton's compilation architecture.
+            with patch.object(torch.cuda, "get_device_capability", return_value=capability):
+                return original_gate(device)
+
+        x = T(17, 33, device=device)
+        for cast in (False, True):
+            with self.subTest(cast=cast):
+                def fn(x):
+                    s = x.sigmoid()
+                    result = torch.cat((s * x, s + x), -1)
+                    if cast:
+                        result = result.bfloat16()
+                    return result, (x * x).sum(-1, keepdim=True)
+
+                with (
+                    ppu_version(ppu),
+                    config.patch(realize_opcount_threshold=15),
+                    patch.object(GraphLowering, "__init__", record_init),
+                    patch.object(lowering, "is_ppu_sm89", device_gate),
+                    patch.object(lowering, "_create_shared_read_cat") as create,
+                    patch.object(lowering, "_cat_inputs_share_read") as admission,
+                ):
+                    actual, code, kernels = SharedReadCatTests.compile_cat(self, fn, (x,))
+                    with patch.object(lowering, "_cat_inputs_share_read", return_value=False):
+                        expected, base_code, base_kernels = SharedReadCatTests.compile_cat(
+                            self, fn, (x,)
+                        )
+                create.assert_not_called()
+                admission.assert_not_called()
+                for a, b in zip(actual, expected):
+                    SharedReadCatTests.assert_same_bits(self, a, b)
+                self.assertEqual(kernels, base_kernels)
+                self.assertEqual(code.count("tl.load("), base_code.count("tl.load("))
+                self.assertEqual(code.count("tl.store("), base_code.count("tl.store("))
+        self.assertTrue(graphs)
+        for graph in graphs:
+            self.assertFalse(graph.no_fuse_with_reduction)
+            records = graph.pending_shared_read_cats
+            self.assertFalse(records)
+            self.assertEqual(records.insertions, 0)
+            self.assertEqual(records.pops, 0)
+            self.assertEqual(records.lookups, 0)
+
+
+instantiate_parametrized_tests(SharedReadCatAdmissionTests)
+instantiate_device_type_tests(SharedReadCatIsolationTests, globals(), only_for=GPU_TYPE)
+
+
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests
 
-    if HAS_GPU_AND_TRITON:
-        run_tests(needs="filelock")
+    run_tests(needs="filelock")

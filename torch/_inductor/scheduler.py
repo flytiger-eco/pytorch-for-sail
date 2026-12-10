@@ -101,6 +101,7 @@ from .utils import (
     is_gpu,
     is_multi_outputs_template,
     is_output_of_multi_outputs_template,
+    is_ppu_sm89,
     is_wait,
     sympy_product,
     sympy_subs,
@@ -7375,9 +7376,15 @@ class Scheduler:
         if node1 is node2:
             return False
 
-        if (node1.is_reduction() or node2.is_reduction()) and (
-            (node1.get_buffer_names() | node2.get_buffer_names())
-            & V.graph.no_fuse_with_reduction
+        if (
+            getattr(torch.version, "ppu", None)
+            and V.graph.no_fuse_with_reduction
+            and (node1.is_reduction() or node2.is_reduction())
+            and is_ppu_sm89(node1.get_device())
+            and (
+                (node1.get_buffer_names() | node2.get_buffer_names())
+                & V.graph.no_fuse_with_reduction
+            )
         ):
             WhyNoFuse(node1, node2)("shared-read cat preserves independent reduction")
             return False
