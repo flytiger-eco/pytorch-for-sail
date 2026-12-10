@@ -557,15 +557,17 @@ class TestGroupedMMIsolation(TestCase):
             "and not torch.version.hip",
             mode="eval",
         ).body
-        self.assertTrue(
-            any(
-                isinstance(node, ast.UnaryOp)
-                and isinstance(node.op, ast.Not)
-                and ast.dump(node.operand) == ast.dump(expected)
-                for statement in branch.orelse
-                for node in ast.walk(statement)
-            )
-        )
+        # The else branch must be exactly the original upstream gate.
+        self.assertEqual(len(branch.orelse), 1)
+        generic = branch.orelse[0]
+        self.assertIsInstance(generic, ast.If)
+        self.assertIsInstance(generic.test, ast.UnaryOp)
+        self.assertIsInstance(generic.test.op, ast.Not)
+        self.assertEqual(ast.dump(generic.test.operand), ast.dump(expected))
+        self.assertEqual(len(generic.body), 1)
+        self.assertIsInstance(generic.body[0], ast.Return)
+        self.assertEqual(ast.dump(generic.body[0].value), ast.dump(ast.Constant(False)))
+        self.assertEqual(generic.orelse, [])
         self.assertNotIn(
             "supported_arch",
             {node.id for node in ast.walk(function) if isinstance(node, ast.Name)},

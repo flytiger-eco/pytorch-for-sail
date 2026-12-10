@@ -278,12 +278,12 @@ def can_use_triton_kernel(
     device = mat_a.get_device()
     if not torch.cuda.is_available():
         return False
+    if device.type != "cuda":
+        return False
     if is_ppu_sm89(device):
         if torch.version.hip:
             return False
     else:
-        if device.type != "cuda":
-            return False
         if not (
             torch.cuda.is_available()
             and torch.cuda.get_device_capability() >= (9, 0)
