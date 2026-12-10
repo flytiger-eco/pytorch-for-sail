@@ -2,6 +2,7 @@
 import ast
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
@@ -564,6 +565,19 @@ class TestGroupedMMIsolation(TestCase):
         self.assertEqual(cfg.kwargs, config_kwargs)
         self.assertEqual(namespace["kwargs"], kwargs)
 
+    @parametrize("scale_dtype", [torch.float32, torch.float8_e8m0fnu])
+    def test_scaled_grouped_type_gate(self, scale_dtype):
+        from torch._inductor.lowering import unsupported_input_tensor
+
+        scale = torch.empty(16, dtype=scale_dtype)
+        grouped_node = SimpleNamespace(target=torch.ops.aten._scaled_grouped_mm.default)
+        self.assertEqual(
+            unsupported_input_tensor(scale, grouped_node),
+            scale_dtype == torch.float8_e8m0fnu,
+        )
+        mm_node = SimpleNamespace(target=torch.ops.aten._scaled_mm.default)
+        self.assertFalse(unsupported_input_tensor(scale, mm_node))
+
     @parametrize("is_ppu", [None, False, True])
     @parametrize(
         "a_is_2d,b_is_2d",
@@ -597,6 +611,16 @@ class TestGroupedMMIsolation(TestCase):
             store_output=lambda *args, **kwargs: "pass",
         )
         ast.parse(text)
+        if scaled:
+            self.assertIn("accumulator.to(tl.float32) * scale_a * scale_b", text)
+            self.assertNotIn("dot_scaled", text)
+            if a_is_2d and not b_is_2d:
+                self.assertIn("m_scale_start_offset = m_start_offset", text)
+            elif not a_is_2d and b_is_2d:
+                self.assertIn("n_scale_start_offset = n_start_offset", text)
+            else:
+                self.assertIn("m_scale_start_offset = g * M", text)
+                self.assertIn("n_scale_start_offset = g * N", text)
         self.assertNotIn("EVEN_K", text)
         self.assertNotIn("offs_k0", text)
         if is_ppu:
@@ -623,7 +647,9 @@ class TestGroupedMMIsolation(TestCase):
     "Requires PPU and Triton",
 )
 class TestGroupedMMPPU(InductorTestCase):
-    def check_compiled(self, a, b, offs, expected, ctas_per_sm, block_m=16, block_n=64):
+    def check_compiled(
+        self, a, b, offs, expected, ctas_per_sm, block_m=16, block_n=64, scales=None
+    ):
         import torch._inductor.lowering
         from torch._inductor import config
         from torch._inductor.codecache import PyCodeCache
@@ -645,7 +671,7 @@ class TestGroupedMMPPU(InductorTestCase):
         )
         torch._dynamo.reset()
         compiled = torch.compile(
-            F.grouped_mm,
+            torch._scaled_grouped_mm if scales is not None else F.grouped_mm,
             fullgraph=True,
             dynamic=False,
             options={
@@ -654,14 +680,19 @@ class TestGroupedMMPPU(InductorTestCase):
                 "triton.cudagraphs": False,
             },
         )
+        inputs = [a, b]
+        op_kwargs = {"offs": offs}
+        if scales is not None:
+            inputs.extend(scales)
+            op_kwargs["out_dtype"] = torch.bfloat16
         with (
-            config.patch(fx_graph_cache=False, fx_graph_remote_cache=False),
+            config.patch(force_disable_caches=True),
             patch(
                 "torch._inductor.kernel.mm_grouped.grouped_mm_ppu_configs",
                 return_value=[cfg],
             ),
         ):
-            actual, code = run_and_get_code(compiled, a, b, offs=offs)
+            actual, code = run_and_get_code(compiled, *inputs, **op_kwargs)
         text = "\n".join(code)
         self.assertIn("triton_tem_fused", text)
         self.assertRegex(text, rf"CTAS_PER_SM\s*:\s*tl.constexpr\s*=\s*{ctas_per_sm}\b")
@@ -678,10 +709,127 @@ class TestGroupedMMPPU(InductorTestCase):
         )
         self.assertIn(f", {get_num_sms() * ctas_per_sm}, 1, 1, stream=", text)
         self.assertIn("tidx += NUM_SMS * CTAS_PER_SM", text)
-        direct = PyCodeCache.load(text).call([a, b, offs])[0]
-        self.assertEqual(actual, expected, atol=0.125, rtol=0.01)
+        if offs is not None:
+            inputs.append(offs)
+        direct = PyCodeCache.load(text).call(inputs)[0]
+        if scales is not None:
+            self.assertIn("accumulator.to(tl.float32) * scale_a * scale_b", text)
+            self.assertNotIn("make_tensor_descriptor", text)
+            self.assertNotIn("torch.ops.aten._scaled_grouped_mm.default(", text)
+            self.assertTrue(actual.isfinite().all().item())
+            self.assertEqual(actual, expected, atol=0.03, rtol=0.03)
+        else:
+            self.assertEqual(actual, expected, atol=0.125, rtol=0.01)
         self.assertEqual(direct, actual, atol=0, rtol=0)
         return actual
+
+    @onlyCUDA
+    @parametrize("ctas_per_sm", [1, 2, 4])
+    @parametrize("layout", ["ragged_m", "ragged_n", "ragged_k", "batched"])
+    @dtypes(torch.float8_e4m3fn)
+    def test_scaled_rowwise(self, device, dtype, ctas_per_sm, layout):
+        from torch._inductor.utils import is_triton_fp8_dtype_supported
+
+        if not is_triton_fp8_dtype_supported(dtype, torch.device(device)):
+            self.skipTest("Triton does not support this FP8 dtype")
+        g, m, n, k = 3, 32, 64, 128
+        if layout == "ragged_m":
+            a_shape, b_shape = (64, k), (g, n, k)
+            ends = [16, 16, 64]
+            sa_shape, sb_shape = (64,), (g, n)
+        elif layout == "ragged_n":
+            a_shape, b_shape = (g, m, k), (64, k)
+            ends = [16, 16, 64]
+            sa_shape, sb_shape = (g, m), (64,)
+        elif layout == "ragged_k":
+            a_shape, b_shape = (m, k), (n, k)
+            ends = [48, 48, k]
+            sa_shape, sb_shape = (g * m,), (g * n,)
+        else:
+            a_shape, b_shape = (g, m, k), (g, n, k)
+            ends = None
+            sa_shape, sb_shape = (g, m), (g, n)
+        a = (torch.randn(a_shape, device=device) * 2).to(dtype)
+        b = (torch.randn(b_shape, device=device) * 2).to(dtype).transpose(-2, -1)
+        sa = torch.rand(sa_shape, device=device) * 0.25 + 0.01
+        sb = torch.rand(sb_shape, device=device) * 0.25 + 0.01
+        offs = (
+            torch.tensor(ends, device=device, dtype=torch.int32)
+            if ends is not None
+            else None
+        )
+        a_ref, b_ref = a.cpu().double(), b.cpu().double()
+        sa_ref, sb_ref = sa.cpu().double(), sb.cpu().double()
+        if layout == "ragged_k":
+            sa_ref, sb_ref = sa_ref.view(g, m), sb_ref.view(g, n)
+        ref = []
+        start = 0
+        for group in range(g):
+            end = ends[group] if ends is not None else None
+            if layout == "ragged_m":
+                value = a_ref[start:end] @ b_ref[group]
+                value *= sa_ref[start:end, None] * sb_ref[group, None, :]
+            elif layout == "ragged_n":
+                value = a_ref[group] @ b_ref[:, start:end]
+                value *= sa_ref[group, :, None] * sb_ref[None, start:end]
+            elif layout == "ragged_k":
+                value = a_ref[:, start:end] @ b_ref[start:end]
+                value *= sa_ref[group, :, None] * sb_ref[group, None, :]
+            else:
+                value = a_ref[group] @ b_ref[group]
+                value *= sa_ref[group, :, None] * sb_ref[group, None, :]
+            ref.append(value)
+            start = end
+        if layout == "ragged_m":
+            expected = torch.cat(ref)
+        elif layout == "ragged_n":
+            expected = torch.cat(ref, dim=1)
+        else:
+            expected = torch.stack(ref)
+        self.check_compiled(
+            a,
+            b,
+            offs,
+            expected.to(device=device, dtype=torch.bfloat16),
+            ctas_per_sm,
+            scales=(sa, sb),
+        )
+
+    @onlyCUDA
+    @parametrize("triton_only", [False, True])
+    @dtypes(torch.float8_e4m3fn)
+    def test_mxfp8_falls_back_before_template(self, device, dtype, triton_only):
+        from torch._inductor import config
+        from torch._inductor.exc import InductorError
+        from torch._inductor.graph import GraphLowering
+
+        a = torch.empty((384, 256), dtype=dtype, device=device)
+        b = torch.empty((2, 128, 256), dtype=dtype, device=device).transpose(-2, -1)
+        sa = torch.empty((512, 8), dtype=torch.float8_e8m0fnu, device=device)
+        sb = torch.empty((2, 1024), dtype=torch.float8_e8m0fnu, device=device)
+        offs = torch.tensor([160, 384], dtype=torch.int32, device=device)
+        codes = []
+
+        def capture(code):
+            codes.append(code)
+            raise RuntimeError("GroupedMMCodeCaptured")
+
+        compiled = torch.compile(
+            torch._scaled_grouped_mm, fullgraph=True, dynamic=False
+        )
+        with (
+            config.patch(
+                force_disable_caches=True,
+                max_autotune_gemm=triton_only,
+                max_autotune_gemm_backends="TRITON" if triton_only else "ATEN,TRITON",
+            ),
+            patch.object(GraphLowering, "save_output_code", capture),
+            self.assertRaisesRegex(InductorError, "GroupedMMCodeCaptured"),
+        ):
+            compiled(a, b, sa, sb, offs=offs, out_dtype=torch.bfloat16)
+        text = "\n".join(codes)
+        self.assertIn("torch.ops.aten._scaled_grouped_mm.default(", text)
+        self.assertNotIn("triton_tem_fused", text)
 
     @onlyCUDA
     @parametrize("ctas_per_sm", [1, 2, 4])
