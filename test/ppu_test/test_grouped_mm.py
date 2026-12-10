@@ -873,6 +873,138 @@ class TestGroupedMMIsolation(TestCase):
             actual = self.grouped.create_offsets(box, True, False, 6, 32, 64, 8)
         self.assertEqual(actual, torch.empty(0, dtype=torch.int32))
 
+    def test_disable_flag_definition(self):
+        tree = ast.parse(Path(self.grouped.__file__).read_text())
+        assignment = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name)
+                and target.id == "_PPU_GROUPED_MM_OPT_DISABLED"
+                for target in node.targets
+            )
+        )
+        expected = ast.parse(
+            'os.environ.get("PYTORCH_DISABLE_PPU_GROUPED_MM_OPT") == "1"',
+            mode="eval",
+        ).body
+        self.assertEqual(ast.dump(assignment.value), ast.dump(expected))
+
+    @parametrize("disabled", [False, True])
+    @parametrize("ppu_version", [None, "13.0"])
+    @parametrize("capability", [(8, 9), (9, 0)])
+    def test_disable_flag_capability_gate(self, disabled, ppu_version, capability):
+        mat_a, mat_b = Mock(), Mock()
+        mat_a.get_device.return_value = torch.device("cuda:1")
+        mat_a.get_size.return_value = [17, 128]
+        mat_b.get_size.return_value = [128, 65]
+        with (
+            patch.object(self.grouped, "_PPU_GROUPED_MM_OPT_DISABLED", disabled),
+            patch.object(torch.version, "ppu", ppu_version, create=True),
+            patch.object(torch.version, "hip", None),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "get_device_capability", return_value=capability),
+            patch.object(self.grouped, "has_triton", return_value=True),
+        ):
+            actual = self.grouped.can_use_triton_kernel(
+                mat_a, mat_b, object(), None, None
+            )
+        self.assertEqual(
+            actual,
+            capability >= (9, 0)
+            or (bool(ppu_version) and capability == (8, 9) and not disabled),
+        )
+
+    @parametrize("disabled", [False, True])
+    def test_disable_flag_create_offsets(self, disabled):
+        box = Mock()
+        box.get_size.return_value = [6]
+        box.get_dtype.return_value = torch.int32
+        box.get_device.return_value = torch.device("cpu")
+        graph = SimpleNamespace(
+            sizevars=SimpleNamespace(optimization_hint=lambda value: value)
+        )
+        with (
+            patch.object(self.grouped, "_PPU_GROUPED_MM_OPT_DISABLED", disabled),
+            patch.object(self.grouped, "is_ppu_sm89", return_value=True),
+            self.grouped.V.set_graph_handler(graph),
+        ):
+            actual = self.grouped.create_offsets(box, True, False, 6, 32, 64, 8)
+        if disabled:
+            # Pre-optimization generic generation, checked on CPU only.
+            expected = torch.tensor([0, 0, 0, 0, 8, 6], dtype=torch.int32)
+        else:
+            expected = torch.tensor([0, 0, 0, 0, 0, 6], dtype=torch.int32)
+        self.assertEqual(actual, expected)
+
+    @parametrize("scaled", [False, True])
+    @parametrize("empty", [False, True])
+    @parametrize("groups", [0, 2])
+    def test_disable_flag_empty_output_isolation(self, scaled, empty, groups):
+        device = torch.device("cuda")
+        m, n, k = (0 if empty else 16), 32, 64
+        layout = SimpleNamespace(
+            size=[m, n], stride=[n, 1], dtype=torch.bfloat16, device=device
+        )
+        mat_a, mat_b, offs = Mock(), Mock(), Mock()
+        mat_a.get_device.return_value = device
+        mat_a.dtype = torch.float8_e4m3fn if scaled else torch.bfloat16
+        offs.layout.size = [groups]
+        graph = SimpleNamespace(
+            sizevars=SimpleNamespace(
+                check_equals=lambda left, right: left,
+                check_equals_and_simplify=lambda left, right: left,
+                statically_known_equals=lambda left, right: left == right,
+            )
+        )
+        extern = Mock()
+        aten_choice = extern.bind.return_value
+        selected = object()
+        with (
+            patch.object(self.grouped, "_PPU_GROUPED_MM_OPT_DISABLED", True),
+            patch.object(torch.version, "ppu", "13.0", create=True),
+            patch.object(torch.version, "hip", None),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "get_device_capability", return_value=(8, 9)),
+            self.grouped.V.set_graph_handler(graph),
+            patch.object(
+                self.grouped,
+                "grouped_mm_args",
+                return_value=([m, k], [groups, k, n], layout, mat_a, mat_b, offs),
+            ),
+            patch.object(self.grouped, "check_supported_striding"),
+            patch.object(self.grouped, "realize_inputs", side_effect=lambda node: node),
+            patch.object(self.grouped, "use_aten_gemm_kernels", return_value=True),
+            patch.object(self.grouped, "use_triton_template", return_value=False),
+            patch.object(
+                self.grouped, "use_blackwell_cutedsl_grouped_mm", return_value=False
+            ),
+            patch.object(
+                self.grouped, "use_nv_universal_gemm_template", return_value=False
+            ),
+            patch.object(
+                self.grouped, "autotune_select_algorithm", return_value=(selected, None)
+            ) as select,
+            patch.object(self.grouped, "empty_strided") as allocate,
+        ):
+            actual = self.grouped._tuned_grouped_mm_common(
+                "operator",
+                "algorithm",
+                extern,
+                Mock(),
+                mat_a,
+                mat_b,
+                scale_a=Mock() if scaled else None,
+                scale_b=Mock() if scaled else None,
+                offs=offs,
+            )
+        # With the optimization disabled, no sm89 shortcut may fire.
+        self.assertIs(actual, selected)
+        select.assert_called_once()
+        allocate.assert_not_called()
+        aten_choice.output_node.assert_not_called()
+
     @parametrize("ppu_version", [None, "13.0"])
     @parametrize("capability", [(8, 0), (8, 9), (9, 0)])
     @parametrize("device_type", ["cpu", "cuda"])

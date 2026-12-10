@@ -1,5 +1,6 @@
 # mypy: allow-untyped-defs
 import logging
+import os
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -38,6 +39,12 @@ from .mm_common import (
 
 
 log = logging.getLogger(__name__)
+
+# Set PYTORCH_DISABLE_PPU_GROUPED_MM_OPT=1 before importing torch to restore
+# the pre-optimization grouped MM behavior on PPU sm89.
+_PPU_GROUPED_MM_OPT_DISABLED = (
+    os.environ.get("PYTORCH_DISABLE_PPU_GROUPED_MM_OPT") == "1"
+)
 aten = torch.ops.aten
 
 
@@ -279,7 +286,8 @@ def can_use_triton_kernel(
     if not torch.cuda.is_available() or device.type != "cuda":
         return False
     if is_ppu_sm89(device):
-        pass
+        if _PPU_GROUPED_MM_OPT_DISABLED:
+            return False
     else:
         if not (
             torch.cuda.is_available()
@@ -318,18 +326,19 @@ def create_offsets(offs_box, m1_is_2d, m2_is_2d, m, n, k, alignment):
     end_hint = V.graph.sizevars.optimization_hint(end)
     noffs_hint = V.graph.sizevars.optimization_hint(offs_box.get_size()[0])
     if is_ppu_sm89(offs_box.get_device()):
-        if noffs_hint == 0:
-            return torch.empty(
-                0, dtype=offs_box.get_dtype(), device=offs_box.get_device()
+        if not _PPU_GROUPED_MM_OPT_DISABLED:
+            if noffs_hint == 0:
+                return torch.empty(
+                    0, dtype=offs_box.get_dtype(), device=offs_box.get_device()
+                )
+            offs = torch.arange(1, noffs_hint + 1, dtype=torch.float32) * (
+                end_hint / noffs_hint
             )
-        offs = torch.arange(1, noffs_hint + 1, dtype=torch.float32) * (
-            end_hint / noffs_hint
-        )
-        offs[:-1] = (offs[:-1] / alignment).round() * alignment
-        offs = offs.to(torch.int64)
-        offs[:-1].clamp_(min=0, max=(end_hint // alignment) * alignment)
-        offs[-1] = end_hint
-        return offs.to(dtype=offs_box.get_dtype(), device=offs_box.get_device())
+            offs[:-1] = (offs[:-1] / alignment).round() * alignment
+            offs = offs.to(torch.int64)
+            offs[:-1].clamp_(min=0, max=(end_hint // alignment) * alignment)
+            offs[-1] = end_hint
+            return offs.to(dtype=offs_box.get_dtype(), device=offs_box.get_device())
 
     offs = torch.arange(1, noffs_hint + 1, dtype=torch.float32) * (
         end_hint / noffs_hint
@@ -440,12 +449,13 @@ def _tuned_grouped_mm_common(
             a_is_2d, b_is_2d = False, False
 
     if is_ppu_sm89(mat_a.get_device()):
-        if scale_a is not None and not is_nonzero:
-            return empty_strided(
-                layout.size, layout.stride, dtype=layout.dtype, device=layout.device
-            )
-        if V.graph.sizevars.statically_known_equals(g, 0):
-            return aten_choice.output_node()
+        if not _PPU_GROUPED_MM_OPT_DISABLED:
+            if scale_a is not None and not is_nonzero:
+                return empty_strided(
+                    layout.size, layout.stride, dtype=layout.dtype, device=layout.device
+                )
+            if V.graph.sizevars.statically_known_equals(g, 0):
+                return aten_choice.output_node()
 
     if (
         is_nonzero
