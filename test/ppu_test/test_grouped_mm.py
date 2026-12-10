@@ -1,3 +1,4 @@
+# Owner(s): ["module: inductor"]
 import ast
 import unittest
 from pathlib import Path
@@ -33,41 +34,336 @@ _TRACE_CASES = {
         2048,
         768,
         (
-            497, 342, 349, 630, 573, 454, 586, 455, 336, 410, 472, 312,
-            409, 413, 350, 569, 560, 668, 548, 524, 839, 456, 407, 352,
-            479, 680, 446, 505, 513, 445, 269, 598, 666, 280, 478, 494,
-            698, 426, 536, 463, 505, 364, 425, 540, 281, 464, 235, 439,
-            704, 301, 684, 647, 678, 500, 358, 624, 1020, 474, 430, 530,
-            529, 489, 521, 473, 597, 598, 349, 360, 448, 741, 901, 514,
-            402, 422, 357, 475, 577, 510, 367, 383, 702, 308, 320, 505,
-            483, 529, 480, 476, 766, 756, 428, 729, 560, 509, 432, 175,
-            567, 540, 877, 463, 379, 432, 381, 647, 425, 370, 448, 520,
-            518, 548, 1390, 516, 621, 474, 533, 643, 823, 1142, 437,
-            617, 486, 414, 336, 548, 225, 391, 571, 393,
+            497,
+            342,
+            349,
+            630,
+            573,
+            454,
+            586,
+            455,
+            336,
+            410,
+            472,
+            312,
+            409,
+            413,
+            350,
+            569,
+            560,
+            668,
+            548,
+            524,
+            839,
+            456,
+            407,
+            352,
+            479,
+            680,
+            446,
+            505,
+            513,
+            445,
+            269,
+            598,
+            666,
+            280,
+            478,
+            494,
+            698,
+            426,
+            536,
+            463,
+            505,
+            364,
+            425,
+            540,
+            281,
+            464,
+            235,
+            439,
+            704,
+            301,
+            684,
+            647,
+            678,
+            500,
+            358,
+            624,
+            1020,
+            474,
+            430,
+            530,
+            529,
+            489,
+            521,
+            473,
+            597,
+            598,
+            349,
+            360,
+            448,
+            741,
+            901,
+            514,
+            402,
+            422,
+            357,
+            475,
+            577,
+            510,
+            367,
+            383,
+            702,
+            308,
+            320,
+            505,
+            483,
+            529,
+            480,
+            476,
+            766,
+            756,
+            428,
+            729,
+            560,
+            509,
+            432,
+            175,
+            567,
+            540,
+            877,
+            463,
+            379,
+            432,
+            381,
+            647,
+            425,
+            370,
+            448,
+            520,
+            518,
+            548,
+            1390,
+            516,
+            621,
+            474,
+            533,
+            643,
+            823,
+            1142,
+            437,
+            617,
+            486,
+            414,
+            336,
+            548,
+            225,
+            391,
+            571,
+            393,
         ),
         (
-            7925, 0, 16, 0, 0, 0, 40, 942, 0, 0, 131, 0, 101, 838, 0,
-            8016, 41, 0, 33, 0, 21, 0, 0, 25, 0, 32, 0, 54, 0, 0, 5,
-            0, 3, 191, 53, 0, 96, 10, 2, 0, 0, 525, 0, 10, 2, 0, 1,
-            5000, 20, 513, 94, 0, 49, 677, 0, 0, 40, 0, 5806, 957,
-            0, 19, 2, 7990, 412, 19, 0, 0, 9, 0, 0, 0, 0, 0, 54, 75,
-            0, 0, 20, 1, 49, 0, 0, 0, 37, 6513, 0, 4, 1, 393, 0, 0,
-            84, 0, 8, 9, 0, 0, 42, 0, 42, 0, 25, 0, 52, 18, 310, 31,
-            0, 12, 93, 84, 0, 7461, 22, 48, 11, 30, 0, 1320, 3, 0,
-            61, 7826, 77, 0, 0, 0,
+            7925,
+            0,
+            16,
+            0,
+            0,
+            0,
+            40,
+            942,
+            0,
+            0,
+            131,
+            0,
+            101,
+            838,
+            0,
+            8016,
+            41,
+            0,
+            33,
+            0,
+            21,
+            0,
+            0,
+            25,
+            0,
+            32,
+            0,
+            54,
+            0,
+            0,
+            5,
+            0,
+            3,
+            191,
+            53,
+            0,
+            96,
+            10,
+            2,
+            0,
+            0,
+            525,
+            0,
+            10,
+            2,
+            0,
+            1,
+            5000,
+            20,
+            513,
+            94,
+            0,
+            49,
+            677,
+            0,
+            0,
+            40,
+            0,
+            5806,
+            957,
+            0,
+            19,
+            2,
+            7990,
+            412,
+            19,
+            0,
+            0,
+            9,
+            0,
+            0,
+            0,
+            0,
+            0,
+            54,
+            75,
+            0,
+            0,
+            20,
+            1,
+            49,
+            0,
+            0,
+            0,
+            37,
+            6513,
+            0,
+            4,
+            1,
+            393,
+            0,
+            0,
+            84,
+            0,
+            8,
+            9,
+            0,
+            0,
+            42,
+            0,
+            42,
+            0,
+            25,
+            0,
+            52,
+            18,
+            310,
+            31,
+            0,
+            12,
+            93,
+            84,
+            0,
+            7461,
+            22,
+            48,
+            11,
+            30,
+            0,
+            1320,
+            3,
+            0,
+            61,
+            7826,
+            77,
+            0,
+            0,
+            0,
         ),
     ),
     "qwen35": (
         2048,
         512,
         (
-            4, 4, 13, 28, 13, 12, 1, 11, 28, 20, 0, 3, 6, 3, 14, 2987,
-            5, 38, 8, 10, 11, 11, 16, 11, 23, 6, 2553, 9, 2230, 12,
-            21, 1369,
+            4,
+            4,
+            13,
+            28,
+            13,
+            12,
+            1,
+            11,
+            28,
+            20,
+            0,
+            3,
+            6,
+            3,
+            14,
+            2987,
+            5,
+            38,
+            8,
+            10,
+            11,
+            11,
+            16,
+            11,
+            23,
+            6,
+            2553,
+            9,
+            2230,
+            12,
+            21,
+            1369,
         ),
         (
-            0, 0, 0, 5024, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 1172, 0, 40, 0, 0, 0, 1,
+            0,
+            0,
+            0,
+            5024,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1172,
+            0,
+            40,
+            0,
+            0,
+            0,
+            1,
         ),
     ),
 }
@@ -77,7 +373,7 @@ _TRACE_CASES = {
 class TestGroupedMMIsolation(TestCase):
     def setUp(self):
         super().setUp()
-        import torch._inductor.lowering
+        import torch._inductor.lowering  # noqa: F401
         from torch._inductor.kernel import mm_common, mm_grouped
 
         self.common = mm_common
@@ -104,10 +400,16 @@ class TestGroupedMMIsolation(TestCase):
         device = torch.device("cuda:1")
         with (
             patch.object(torch.version, "ppu", ppu_version, create=True),
-            patch.object(torch.cuda, "get_device_capability", return_value=capability)
-            as get_capability,
+            patch.object(
+                torch.cuda, "get_device_capability", return_value=capability
+            ) as get_capability,
         ):
-            configs = self.grouped.grouped_mm_configs(device, use_tma_load)
+            self.assertIs(self.grouped.grouped_mm_configs(), self.grouped._NV_CONFIGS)
+            configs = (
+                self.grouped.grouped_mm_ppu_configs(device, use_tma_load)
+                if ppu_version
+                else self.grouped.grouped_mm_configs()
+            )
         if ppu_version and not use_tma_load and capability == (8, 9):
             self.assertIs(configs, self.grouped._PPU_CONFIGS)
             self.assertEqual(len(configs), 576)
@@ -126,7 +428,7 @@ class TestGroupedMMIsolation(TestCase):
             get_capability.assert_not_called()
 
     @parametrize("ppu_version", [None, "13.0"])
-    @parametrize("capability", [(7, 5), (8, 9), (9, 0)])
+    @parametrize("capability", [(7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (10, 0)])
     @parametrize("available", [False, True])
     def test_capability_gate(self, ppu_version, capability, available):
         device = torch.device("cuda:1")
@@ -139,15 +441,18 @@ class TestGroupedMMIsolation(TestCase):
             patch.object(torch.version, "ppu", ppu_version, create=True),
             patch.object(torch.version, "hip", None),
             patch.object(torch.cuda, "is_available", return_value=available),
-            patch.object(torch.cuda, "get_device_capability", return_value=capability)
-            as get_capability,
+            patch.object(
+                torch.cuda, "get_device_capability", return_value=capability
+            ) as get_capability,
             patch.object(self.grouped, "has_triton", return_value=True),
         ):
             actual = self.grouped.can_use_triton_kernel(
                 mat_a, mat_b, object(), None, None
             )
         self.assertEqual(
-            actual, available and capability >= ((8, 0) if ppu_version else (9, 0))
+            actual,
+            available
+            and (capability >= (9, 0) or (bool(ppu_version) and capability == (8, 9))),
         )
         if not available:
             get_capability.assert_not_called()
@@ -156,7 +461,110 @@ class TestGroupedMMIsolation(TestCase):
         else:
             get_capability.assert_called_once_with()
 
-    @parametrize("is_ppu", [False, True])
+    @parametrize("ppu_version", [None, "13.0"])
+    @parametrize("hip_version", [None, "6.0"])
+    @parametrize("triton_available", [False, True])
+    def test_backend_gate(self, ppu_version, hip_version, triton_available):
+        mat_a, mat_b = Mock(), Mock()
+        mat_a.get_size.return_value = [17, 128]
+        mat_b.get_size.return_value = [128, 65]
+        with (
+            patch.object(torch.version, "ppu", ppu_version, create=True),
+            patch.object(torch.version, "hip", hip_version),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)),
+            patch.object(self.grouped, "has_triton", return_value=triton_available),
+        ):
+            actual = self.grouped.can_use_triton_kernel(
+                mat_a, mat_b, object(), None, None
+            )
+        self.assertEqual(actual, hip_version is None and triton_available)
+
+    @parametrize("ppu_version", [None, "13.0"])
+    @parametrize("capability", [(8, 9), (9, 0)])
+    @parametrize("use_tma_load", [False, True])
+    @parametrize("ctas_per_sm", [None, 4])
+    def test_choice_isolation(self, ppu_version, capability, use_tma_load, ctas_per_sm):
+        source = ast.parse(Path(self.grouped.__file__).read_text())
+        function = next(
+            node
+            for node in source.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "_tuned_grouped_mm_common"
+        )
+        branch = next(
+            node
+            for node in ast.walk(function)
+            if isinstance(node, ast.If)
+            and isinstance(node.body[0], ast.Expr)
+            and isinstance(node.body[0].value, ast.Call)
+            and isinstance(node.body[0].value.func, ast.Name)
+            and node.body[0].value.func.id == "_append_ppu_grouped_mm_choices"
+        )
+        config_kwargs = {"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 64}
+        if ctas_per_sm is not None:
+            config_kwargs["CTAS_PER_SM"] = ctas_per_sm
+        cfg = self.grouped.Config(dict(config_kwargs), num_stages=3, num_warps=4)
+        mat_a, kernel_template = Mock(), Mock()
+        mat_a.dtype = torch.bfloat16
+        device = torch.device("cuda:1")
+        mat_a.get_device.return_value = device
+        kwargs = {"USE_TMA_LOAD": use_tma_load, "SCALED": False}
+        namespace = {
+            **self.grouped.__dict__,
+            "choices": [],
+            "kernel_template": kernel_template,
+            "input_nodes": [mat_a],
+            "layout": object(),
+            "mat_a": mat_a,
+            "g": 2,
+            "m": 128,
+            "kwargs": dict(kwargs),
+        }
+        with (
+            patch.object(torch.version, "ppu", ppu_version, create=True),
+            patch.object(torch.cuda, "get_device_capability", return_value=capability),
+            patch.object(
+                self.grouped, "grouped_mm_configs", return_value=[cfg]
+            ) as nv_configs,
+            patch.object(
+                self.grouped, "grouped_mm_ppu_configs", return_value=[cfg]
+            ) as ppu_configs,
+            patch.object(
+                self.grouped, "early_config_prune", return_value=[cfg]
+            ) as prune,
+        ):
+            namespace.update(grouped_mm_configs=nv_configs, early_config_prune=prune)
+            exec(
+                compile(
+                    ast.Module(body=[branch], type_ignores=[]),
+                    "<choice_branch>",
+                    "exec",
+                ),
+                namespace,
+            )
+        kernel_template.maybe_append_choice.assert_called_once()
+        actual = kernel_template.maybe_append_choice.call_args.kwargs
+        if ppu_version:
+            nv_configs.assert_not_called()
+            expected_tma = use_tma_load and capability >= (9, 0)
+            ppu_configs.assert_called_once_with(device, expected_tma)
+            self.assertIs(actual["IS_PPU"], True)
+            self.assertEqual(actual["CTAS_PER_SM"], ctas_per_sm or 1)
+            self.assertEqual(actual["USE_TMA_LOAD"], expected_tma)
+        else:
+            ppu_configs.assert_not_called()
+            nv_configs.assert_called_once_with()
+            self.assertNotIn("IS_PPU", actual)
+            self.assertEqual(actual["USE_TMA_LOAD"], use_tma_load)
+            for key, value in config_kwargs.items():
+                self.assertEqual(actual[key], value)
+            if ctas_per_sm is None:
+                self.assertNotIn("CTAS_PER_SM", actual)
+        self.assertEqual(cfg.kwargs, config_kwargs)
+        self.assertEqual(namespace["kwargs"], kwargs)
+
+    @parametrize("is_ppu", [None, False, True])
     @parametrize(
         "a_is_2d,b_is_2d",
         [(False, False), (False, True), (True, False), (True, True)],
@@ -170,9 +578,11 @@ class TestGroupedMMIsolation(TestCase):
             Path(__file__).resolve().parents[2]
             / "torch/_inductor/kernel/templates/triton_mm_grouped.py.jinja"
         ).read_text()
-        template = jinja2.Environment(undefined=jinja2.StrictUndefined).from_string(source)
+        template = jinja2.Environment(undefined=jinja2.StrictUndefined).from_string(
+            source
+        )
         text = template.render(
-            IS_PPU=is_ppu,
+            **({"IS_PPU": is_ppu} if is_ppu is not None else {}),
             A_IS_2D=a_is_2d,
             B_IS_2D=b_is_2d,
             A_IS_K_MAJOR=True,
@@ -213,17 +623,15 @@ class TestGroupedMMIsolation(TestCase):
     "Requires PPU and Triton",
 )
 class TestGroupedMMPPU(InductorTestCase):
-    def check_compiled(
-        self, a, b, offs, expected, ctas_per_sm, block_m=16, block_n=64
-    ):
+    def check_compiled(self, a, b, offs, expected, ctas_per_sm, block_m=16, block_n=64):
         import torch._inductor.lowering
         from torch._inductor import config
         from torch._inductor.codecache import PyCodeCache
         from torch._inductor.kernel.mm_grouped import Config
         from torch._inductor.utils import get_num_sms, run_and_get_code
 
-        if torch.cuda.get_device_capability(a.device) < (8, 0):
-            self.skipTest("Requires PPU SM80 or later")
+        if torch.cuda.get_device_capability(a.device) != (8, 9):
+            self.skipTest("Requires PPU SM89")
         cfg = Config(
             {
                 "BLOCK_M": block_m,
@@ -249,7 +657,8 @@ class TestGroupedMMPPU(InductorTestCase):
         with (
             config.patch(fx_graph_cache=False, fx_graph_remote_cache=False),
             patch(
-                "torch._inductor.kernel.mm_grouped.grouped_mm_configs", return_value=[cfg]
+                "torch._inductor.kernel.mm_grouped.grouped_mm_ppu_configs",
+                return_value=[cfg],
             ),
         ):
             actual, code = run_and_get_code(compiled, a, b, offs=offs)
@@ -281,7 +690,9 @@ class TestGroupedMMPPU(InductorTestCase):
     @dtypes(torch.bfloat16)
     def test_ragged_k(self, device, dtype, ctas_per_sm, k_stride, empty_groups):
         m, n, k = 17, 65, 128
-        a = torch.randn(k * k_stride, 24, device=device, dtype=dtype).t()[:m, ::k_stride]
+        a = torch.randn(k * k_stride, 24, device=device, dtype=dtype).t()[
+            :m, ::k_stride
+        ]
         b = torch.randn(k * k_stride, 72, device=device, dtype=dtype)[::k_stride, :n]
         ends = [0, 48, 48, 128] if empty_groups else [48, 128]
         offs = torch.tensor(ends, device=device, dtype=torch.int32)
@@ -365,6 +776,8 @@ class TestGroupedMMPPU(InductorTestCase):
     @onlyCUDA
     @dtypes(torch.bfloat16)
     def test_torchtitan_compiled_backward(self, device, dtype):
+        if torch.cuda.get_device_capability(device) != (8, 9):
+            self.skipTest("Requires PPU SM89")
         from torch._inductor import config
         from torch._inductor.kernel.mm_grouped import Config
         from torch._inductor.utils import run_and_get_code
@@ -414,7 +827,8 @@ class TestGroupedMMPPU(InductorTestCase):
         with (
             config.patch(fx_graph_cache=False, fx_graph_remote_cache=False),
             patch(
-                "torch._inductor.kernel.mm_grouped.grouped_mm_configs", return_value=[cfg]
+                "torch._inductor.kernel.mm_grouped.grouped_mm_ppu_configs",
+                return_value=[cfg],
             ),
         ):
             actual, code = run_and_get_code(train)

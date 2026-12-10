@@ -82,14 +82,14 @@ _PPU_CONFIGS = [
 ]
 
 
-def grouped_mm_configs(device=None, use_tma_load=False):
-    if (
-        getattr(torch.version, "ppu", None)
-        and not use_tma_load
-        and torch.cuda.get_device_capability(device) == (8, 9)
-    ):
-        return _PPU_CONFIGS
+def grouped_mm_configs():
     return _NV_CONFIGS
+
+
+def grouped_mm_ppu_configs(device, use_tma_load=False):
+    if not use_tma_load and torch.cuda.get_device_capability(device) == (8, 9):
+        return _PPU_CONFIGS
+    return grouped_mm_configs()
 
 
 def early_config_prune(g, m, dtsize, configs, named_args):
@@ -145,6 +145,33 @@ def early_config_prune(g, m, dtsize, configs, named_args):
         pruned_configs.append(config)
 
     return pruned_configs
+
+
+def _append_ppu_grouped_mm_choices(
+    choices, kernel_template, input_nodes, layout, mat_a, g, m, kwargs
+):
+    device = mat_a.get_device()
+    use_tma_load = kwargs["USE_TMA_LOAD"]
+    if use_tma_load:
+        use_tma_load = torch.cuda.get_device_capability(device) >= (9, 0)
+    ppu_kwargs = {**kwargs, "IS_PPU": True, "USE_TMA_LOAD": use_tma_load}
+    for config in early_config_prune(
+        g,
+        m,
+        mat_a.dtype.itemsize,
+        grouped_mm_ppu_configs(device, use_tma_load),
+        ppu_kwargs,
+    ):
+        ppu_config_kwargs = {"CTAS_PER_SM": 1, **config.kwargs}
+        kernel_template.maybe_append_choice(
+            choices,
+            input_nodes=input_nodes,
+            layout=layout,
+            num_stages=config.num_stages,
+            num_warps=config.num_warps,
+            **ppu_kwargs,
+            **ppu_config_kwargs,
+        )
 
 
 triton_grouped_mm_template = TritonTemplate(
@@ -243,16 +270,16 @@ def can_use_triton_kernel(
     scale_result: TensorBox | None,
 ) -> bool:
     if getattr(torch.version, "ppu", None):
-        supported_device = (
-            torch.cuda.is_available()
-            and torch.cuda.get_device_capability(mat_a.get_device()) >= (8, 0)
-        )
-    else:
-        supported_device = (
-            torch.cuda.is_available()
-            and torch.cuda.get_device_capability() >= (9, 0)
-        )
-    if not (supported_device and not torch.version.hip):
+        if not torch.cuda.is_available() or torch.version.hip:
+            return False
+        capability = torch.cuda.get_device_capability(mat_a.get_device())
+        if not (capability == (8, 9) or capability >= (9, 0)):
+            return False
+    elif not (
+        torch.cuda.is_available()
+        and torch.cuda.get_device_capability() >= (9, 0)
+        and not torch.version.hip
+    ):
         return False
     if not has_triton():
         return False
@@ -410,11 +437,7 @@ def _tuned_grouped_mm_common(
             triton_has_make_tensor_descriptor
             or triton_has_experimental_make_tensor_descriptor
         )
-        is_ppu = bool(getattr(torch.version, "ppu", None))
-        if is_ppu and use_tma_load:
-            use_tma_load = torch.cuda.get_device_capability(mat_a.get_device()) >= (9, 0)
         kwargs = {
-            "IS_PPU": is_ppu,
             "SCALED": scaled,
             "A_IS_2D": a_is_2d,
             "B_IS_2D": b_is_2d,
@@ -426,25 +449,23 @@ def _tuned_grouped_mm_common(
             "USE_EXPERIMENTAL_MAKE_TENSOR_DESCRIPTOR": triton_has_experimental_make_tensor_descriptor,
         }
 
-        for config in early_config_prune(
-            g,
-            m,
-            mat_a.dtype.itemsize,
-            grouped_mm_configs(mat_a.get_device(), use_tma_load),
-            kwargs,
-        ):
-            cfg_kwargs = dict(config.kwargs)
-            if is_ppu:
-                cfg_kwargs.setdefault("CTAS_PER_SM", 1)
-            kernel_template.maybe_append_choice(
-                choices,
-                input_nodes=input_nodes,
-                layout=layout,
-                num_stages=config.num_stages,
-                num_warps=config.num_warps,
-                **kwargs,
-                **cfg_kwargs,
+        if getattr(torch.version, "ppu", None):
+            _append_ppu_grouped_mm_choices(
+                choices, kernel_template, input_nodes, layout, mat_a, g, m, kwargs
             )
+        else:
+            for config in early_config_prune(
+                g, m, mat_a.dtype.itemsize, grouped_mm_configs(), kwargs
+            ):
+                kernel_template.maybe_append_choice(
+                    choices,
+                    input_nodes=input_nodes,
+                    layout=layout,
+                    num_stages=config.num_stages,
+                    num_warps=config.num_warps,
+                    **kwargs,
+                    **config.kwargs,
+                )
 
     if use_blackwell_cutedsl_grouped_mm(
         mat_a, mat_b, layout, a_is_2d, b_is_2d, offs, bias, scale_result
