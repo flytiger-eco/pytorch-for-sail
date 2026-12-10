@@ -276,13 +276,10 @@ def can_use_triton_kernel(
     scale_result: TensorBox | None,
 ) -> bool:
     device = mat_a.get_device()
-    if not torch.cuda.is_available():
-        return False
-    if device.type != "cuda":
+    if not torch.cuda.is_available() or device.type != "cuda":
         return False
     if is_ppu_sm89(device):
-        if torch.version.hip:
-            return False
+        pass
     else:
         if not (
             torch.cuda.is_available()

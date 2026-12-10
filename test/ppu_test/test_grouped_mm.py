@@ -675,9 +675,11 @@ class TestGroupedMMIsolation(TestCase):
             )
         self.assertEqual(
             actual,
-            hip_version is None
-            and triton_available
-            and (bool(ppu_version) or capability >= (9, 0)),
+            triton_available
+            and (
+                (bool(ppu_version) and capability == (8, 9))
+                or (hip_version is None and capability >= (9, 0))
+            ),
         )
 
     @parametrize("ppu_version", [None, "13.0"])
