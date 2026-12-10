@@ -375,24 +375,73 @@ class TestGroupedMMIsolation(TestCase):
     def setUp(self):
         super().setUp()
         import torch._inductor.lowering  # noqa: F401
+        from torch._inductor import utils
         from torch._inductor.kernel import mm_common, mm_grouped
 
         self.common = mm_common
         self.grouped = mm_grouped
+        self.utils = utils
+
+    @parametrize("is_ppu", [None, False, True])
+    @parametrize("ctas_per_sm", [1, 2, 4])
+    def test_grid(self, is_ppu, ctas_per_sm):
+        meta = {"NUM_SMS": 39, "CTAS_PER_SM": ctas_per_sm}
+        if is_ppu is not None:
+            meta["IS_PPU"] = is_ppu
+        expected = (39 * (ctas_per_sm if is_ppu else 1), 1, 1)
+        self.assertEqual(self.common.persistent_grouped_mm_grid(meta), expected)
+        self.assertEqual(self.common.persistent_grouped_mm_grid.sympy_call(meta), expected)
+        self.assertEqual(
+            self.common.persistent_grouped_mm_grid({"NUM_SMS": 39}), (39, 1, 1)
+        )
+
+    def test_ppu_guards_use_shared_helper(self):
+        self.assertIs(self.grouped.is_ppu_sm89, self.utils.is_ppu_sm89)
+        self.assertFalse(hasattr(self.common, "is_ppu_sm89"))
+        source = Path(self.grouped.__file__).read_text()
+        self.assertNotRegex(
+            source,
+            r"getattr\(torch\.version,\s*['\"]ppu['\"]|torch\.version\.ppu",
+        )
+        tree = ast.parse(source)
+        calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "is_ppu_sm89"
+        ]
+        gates = [
+            node.test
+            for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and isinstance(node.test, ast.Call)
+            and isinstance(node.test.func, ast.Name)
+            and node.test.func.id == "is_ppu_sm89"
+        ]
+        self.assertGreater(len(calls), 0)
+        self.assertEqual(set(calls), set(gates))
 
     @parametrize("ppu_version", [None, "13.0"])
-    @parametrize("ctas_per_sm", [1, 2, 4])
-    def test_grid(self, ppu_version, ctas_per_sm):
-        meta = {"NUM_SMS": 39, "CTAS_PER_SM": ctas_per_sm}
-        expected = (39 * (ctas_per_sm if ppu_version else 1), 1, 1)
-        with patch.object(torch.version, "ppu", ppu_version, create=True):
-            self.assertEqual(self.common.persistent_grouped_mm_grid(meta), expected)
-            self.assertEqual(
-                self.common.persistent_grouped_mm_grid.sympy_call(meta), expected
-            )
-            self.assertEqual(
-                self.common.persistent_grouped_mm_grid({"NUM_SMS": 39}), (39, 1, 1)
-            )
+    @parametrize("capability", [(8, 0), (8, 6), (8, 9), (9, 0)])
+    @parametrize("device_type", [None, "cpu", "cuda"])
+    def test_ppu_sm89_helper(self, ppu_version, capability, device_type):
+        device = torch.device(device_type) if device_type is not None else None
+        self.assertIs(self.grouped.is_ppu_sm89, self.utils.is_ppu_sm89)
+        self.assertFalse(hasattr(self.common, "is_ppu_sm89"))
+        with (
+            patch.object(torch.version, "ppu", ppu_version, create=True),
+            patch.object(
+                torch.cuda, "get_device_capability", return_value=capability
+            ) as get_capability,
+        ):
+            actual = self.utils.is_ppu_sm89(device)
+        queries = bool(ppu_version) and device_type == "cuda"
+        self.assertEqual(actual, bool(queries and capability == (8, 9)))
+        if queries:
+            get_capability.assert_called_once_with(device)
+        else:
+            get_capability.assert_not_called()
 
     @parametrize("ppu_version", [None, "13.0"])
     @parametrize("capability", [(8, 0), (8, 9), (9, 0)])
@@ -401,6 +450,8 @@ class TestGroupedMMIsolation(TestCase):
         device = torch.device("cuda:1")
         with (
             patch.object(torch.version, "ppu", ppu_version, create=True),
+            patch.object(torch.version, "hip", None),
+            patch.object(torch.cuda, "is_available", return_value=True),
             patch.object(
                 torch.cuda, "get_device_capability", return_value=capability
             ) as get_capability,
@@ -423,7 +474,7 @@ class TestGroupedMMIsolation(TestCase):
                 self.assertNotIn("CTAS_PER_SM", config.kwargs)
         for config in configs:
             self.assertNotIn("EVEN_K", config.kwargs)
-        if ppu_version and not use_tma_load:
+        if ppu_version:
             get_capability.assert_called_once_with(device)
         else:
             get_capability.assert_not_called()
@@ -457,10 +508,12 @@ class TestGroupedMMIsolation(TestCase):
         )
         if not available:
             get_capability.assert_not_called()
-        elif ppu_version:
-            get_capability.assert_called_once_with(device)
         else:
-            get_capability.assert_called_once_with()
+            expected_queries = 2 if ppu_version and capability != (8, 9) else 1
+            self.assertEqual(get_capability.call_count, expected_queries)
+            for args, kwargs in get_capability.call_args_list:
+                self.assertEqual(args, (device,))
+                self.assertEqual(kwargs, {})
 
     @parametrize("available", [False, True])
     def test_ppu_cpu_capability_gate(self, available):
@@ -546,6 +599,8 @@ class TestGroupedMMIsolation(TestCase):
         }
         with (
             patch.object(torch.version, "ppu", ppu_version, create=True),
+            patch.object(torch.version, "hip", None),
+            patch.object(torch.cuda, "is_available", return_value=True),
             patch.object(torch.cuda, "get_device_capability", return_value=capability),
             patch.object(
                 self.grouped, "grouped_mm_configs", return_value=[cfg]
@@ -568,7 +623,7 @@ class TestGroupedMMIsolation(TestCase):
             )
         kernel_template.maybe_append_choice.assert_called_once()
         actual = kernel_template.maybe_append_choice.call_args.kwargs
-        if ppu_version:
+        if ppu_version and capability == (8, 9):
             nv_configs.assert_not_called()
             expected_tma = use_tma_load and capability >= (9, 0)
             ppu_configs.assert_called_once_with(device, expected_tma)
@@ -606,7 +661,7 @@ class TestGroupedMMIsolation(TestCase):
             sizevars=SimpleNamespace(optimization_hint=lambda value: value)
         )
         with (
-            patch.object(torch.version, "ppu", ppu_version, create=True),
+            patch.object(self.grouped, "is_ppu_sm89", return_value=bool(ppu_version)),
             self.grouped.V.set_graph_handler(graph),
         ):
             actual = self.grouped.create_offsets(
@@ -629,6 +684,48 @@ class TestGroupedMMIsolation(TestCase):
             expected[-1] = end
             self.assertEqual(actual, expected.to(torch.int32))
 
+    @parametrize("ppu_version", [None, "13.0"])
+    @parametrize("a_is_2d,b_is_2d", [(True, False), (False, True), (True, True)])
+    @parametrize("end", [2**24 - 1, 2**24 + 3, 2**24 + 7, 2**31 - 1])
+    @parametrize("groups", [1, 6])
+    @parametrize("alignment", [8, 16])
+    def test_create_offsets_large(
+        self, ppu_version, a_is_2d, b_is_2d, end, groups, alignment
+    ):
+        box = Mock()
+        box.get_size.return_value = [groups]
+        box.get_dtype.return_value = torch.int32
+        box.get_device.return_value = torch.device("cpu")
+        graph = SimpleNamespace(
+            sizevars=SimpleNamespace(optimization_hint=lambda value: value)
+        )
+        with (
+            patch.object(self.grouped, "is_ppu_sm89", return_value=bool(ppu_version)),
+            self.grouped.V.set_graph_handler(graph),
+        ):
+            actual = self.grouped.create_offsets(
+                box, a_is_2d, b_is_2d, end, end, end, alignment
+            )
+        self.assertEqual(actual.dtype, torch.int32)
+        self.assertEqual(actual.device, torch.device("cpu"))
+        self.assertEqual(actual.shape, (groups,))
+        if ppu_version:
+            self.assertEqual(actual[-1].item(), end)
+            self.assertTrue((actual >= 0).all().item())
+            self.assertTrue((actual <= end).all().item())
+            self.assertTrue((actual[1:] >= actual[:-1]).all().item())
+            self.assertEqual(
+                actual[:-1] % alignment, torch.zeros(groups - 1, dtype=torch.int32)
+            )
+            self.assertTrue(
+                (actual[:-1] <= (end // alignment) * alignment).all().item()
+            )
+        else:
+            expected = torch.arange(1, groups + 1, dtype=torch.float32) * (end / groups)
+            expected[:-1] = (expected[:-1] / alignment).round() * alignment
+            expected[-1] = end
+            self.assertEqual(actual, expected.to(torch.int32))
+
     def test_create_offsets_zero_groups(self):
         box = Mock()
         box.get_size.return_value = [0]
@@ -638,11 +735,104 @@ class TestGroupedMMIsolation(TestCase):
             sizevars=SimpleNamespace(optimization_hint=lambda value: value)
         )
         with (
-            patch.object(torch.version, "ppu", "13.0", create=True),
+            patch.object(self.grouped, "is_ppu_sm89", return_value=True),
             self.grouped.V.set_graph_handler(graph),
         ):
             actual = self.grouped.create_offsets(box, True, False, 6, 32, 64, 8)
         self.assertEqual(actual, torch.empty(0, dtype=torch.int32))
+
+    @parametrize("ppu_version", [None, "13.0"])
+    @parametrize("capability", [(8, 0), (8, 9), (9, 0)])
+    @parametrize("device_type", ["cpu", "cuda"])
+    @parametrize("scaled", [False, True])
+    @parametrize("empty", [False, True])
+    @parametrize("groups", [0, 2])
+    def test_empty_output_isolation(
+        self, ppu_version, capability, device_type, scaled, empty, groups
+    ):
+        device = torch.device(device_type)
+        m, n, k = (0 if empty else 16), 32, 64
+        layout = SimpleNamespace(
+            size=[m, n], stride=[n, 1], dtype=torch.bfloat16, device=device
+        )
+        mat_a, mat_b, offs = Mock(), Mock(), Mock()
+        mat_a.get_device.return_value = device
+        mat_a.dtype = torch.float8_e4m3fn if scaled else torch.bfloat16
+        offs.layout.size = [groups]
+        graph = SimpleNamespace(
+            sizevars=SimpleNamespace(
+                check_equals=lambda left, right: left,
+                check_equals_and_simplify=lambda left, right: left,
+                statically_known_equals=lambda left, right: left == right,
+            )
+        )
+        extern = Mock()
+        aten_choice = extern.bind.return_value
+        selected, allocated = object(), object()
+        with (
+            patch.object(torch.version, "ppu", ppu_version, create=True),
+            patch.object(torch.version, "hip", None),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(
+                torch.cuda, "get_device_capability", return_value=capability
+            ) as get_capability,
+            self.grouped.V.set_graph_handler(graph),
+            patch.object(
+                self.grouped,
+                "grouped_mm_args",
+                return_value=([m, k], [groups, k, n], layout, mat_a, mat_b, offs),
+            ),
+            patch.object(self.grouped, "check_supported_striding"),
+            patch.object(self.grouped, "realize_inputs", side_effect=lambda node: node),
+            patch.object(self.grouped, "use_aten_gemm_kernels", return_value=True),
+            patch.object(self.grouped, "use_triton_template", return_value=False),
+            patch.object(
+                self.grouped, "use_blackwell_cutedsl_grouped_mm", return_value=False
+            ),
+            patch.object(
+                self.grouped, "use_nv_universal_gemm_template", return_value=False
+            ),
+            patch.object(
+                self.grouped, "autotune_select_algorithm", return_value=(selected, None)
+            ) as select,
+            patch.object(
+                self.grouped, "empty_strided", return_value=allocated
+            ) as allocate,
+        ):
+            actual = self.grouped._tuned_grouped_mm_common(
+                "operator",
+                "algorithm",
+                extern,
+                Mock(),
+                mat_a,
+                mat_b,
+                scale_a=Mock() if scaled else None,
+                scale_b=Mock() if scaled else None,
+                offs=offs,
+            )
+        is_sm89 = bool(ppu_version) and device_type == "cuda" and capability == (8, 9)
+        shortcut = scaled and empty and is_sm89
+        if shortcut:
+            self.assertIs(actual, allocated)
+            allocate.assert_called_once_with(
+                layout.size, layout.stride, dtype=layout.dtype, device=layout.device
+            )
+            select.assert_not_called()
+            aten_choice.output_node.assert_not_called()
+        elif is_sm89 and groups == 0:
+            self.assertIs(actual, aten_choice.output_node.return_value)
+            aten_choice.output_node.assert_called_once()
+            allocate.assert_not_called()
+            select.assert_not_called()
+        else:
+            self.assertIs(actual, selected)
+            allocate.assert_not_called()
+            select.assert_called_once()
+        expected_queries = int(bool(ppu_version) and device_type == "cuda")
+        self.assertEqual(get_capability.call_count, expected_queries)
+        for args, kwargs in get_capability.call_args_list:
+            self.assertEqual(args, (device,))
+            self.assertEqual(kwargs, {})
 
     @parametrize("scale_dtype", [torch.float32, torch.float8_e8m0fnu])
     def test_scaled_grouped_type_gate(self, scale_dtype):
@@ -733,9 +923,9 @@ class TestGroupedMMPPU(InductorTestCase):
         from torch._inductor import config
         from torch._inductor.codecache import PyCodeCache
         from torch._inductor.kernel.mm_grouped import Config
-        from torch._inductor.utils import get_num_sms, run_and_get_code
+        from torch._inductor.utils import get_num_sms, is_ppu_sm89, run_and_get_code
 
-        if torch.cuda.get_device_capability(a.device) != (8, 9):
+        if not is_ppu_sm89(a.device):
             self.skipTest("Requires PPU SM89")
         cfg = Config(
             {
@@ -808,7 +998,7 @@ class TestGroupedMMPPU(InductorTestCase):
         from torch._inductor.select_algorithm import ExternKernelCaller
         from torch._inductor.utils import run_and_get_code
 
-        if torch.cuda.get_device_capability(a.device) != (8, 9):
+        if not mm_grouped.is_ppu_sm89(a.device):
             self.skipTest("Requires PPU SM89")
         configs = [
             mm_grouped.Config(
@@ -991,28 +1181,44 @@ class TestGroupedMMPPU(InductorTestCase):
     @onlyCUDA
     @parametrize("backends", ["ATEN,TRITON", "TRITON", "ATEN"])
     @parametrize("layout", ["ragged_m", "ragged_n", "ragged_k", "batched"])
+    @parametrize("empty_dim", ["groups", "m", "n"])
     @dtypes(torch.float8_e4m3fn)
-    def test_scaled_zero_groups_empty(self, device, dtype, backends, layout):
+    def test_scaled_empty(self, device, dtype, backends, layout, empty_dim):
         from torch._inductor import config
-        from torch._inductor.utils import run_and_get_code
+        from torch._inductor.utils import is_ppu_sm89, run_and_get_code
 
-        m, n, k = 16, 32, 64
+        if not is_ppu_sm89(torch.device(device)):
+            self.skipTest("Requires PPU SM89")
+        torch._dynamo.reset()
+        g, m, n, k = 2, 16, 32, 64
+        if empty_dim == "groups":
+            g = 0
+        elif empty_dim == "m":
+            m = 0
+        else:
+            n = 0
         if layout == "ragged_m":
-            a_shape, b_shape = (0, k), (0, n, k)
-            sa_shape, sb_shape = (0,), (0, n)
-            out_shape, out_stride = (0, n), (n, 1)
+            m = 0 if g == 0 else m
+            a_shape, b_shape = (m, k), (g, n, k)
+            sa_shape, sb_shape = (m,), (g, n)
+            out_shape, out_stride = (m, n), (n, 1)
+            end = m
         elif layout == "ragged_n":
-            a_shape, b_shape = (0, m, k), (0, k)
-            sa_shape, sb_shape = (0, m), (0,)
-            out_shape, out_stride = (m, 0), (0, 1)
+            n = 0 if g == 0 else n
+            a_shape, b_shape = (g, m, k), (n, k)
+            sa_shape, sb_shape = (g, m), (n,)
+            out_shape, out_stride = (m, n), (n, 1)
+            end = n
         elif layout == "ragged_k":
             a_shape, b_shape = (m, k), (n, k)
-            sa_shape, sb_shape = (0,), (0,)
-            out_shape, out_stride = (0, m, n), (m * n, n, 1)
+            sa_shape, sb_shape = (g * m,), (g * n,)
+            out_shape, out_stride = (g, m, n), (m * n, n, 1)
+            end = k
         else:
-            a_shape, b_shape = (0, m, k), (0, n, k)
-            sa_shape, sb_shape = (0, m), (0, n)
-            out_shape, out_stride = (0, m, n), (m * n, n, 1)
+            a_shape, b_shape = (g, m, k), (g, n, k)
+            sa_shape, sb_shape = (g, m), (g, n)
+            out_shape, out_stride = (g, m, n), (m * n, n, 1)
+            end = 0
         a = torch.empty(a_shape, device=device, dtype=dtype)
         b = torch.empty(b_shape, device=device, dtype=dtype).transpose(-2, -1)
         sa = torch.empty(sa_shape, device=device, dtype=torch.float32)
@@ -1020,7 +1226,11 @@ class TestGroupedMMPPU(InductorTestCase):
         offs = (
             None
             if layout == "batched"
-            else torch.empty(0, device=device, dtype=torch.int32)
+            else torch.tensor(
+                [end * (group + 1) // g for group in range(g)],
+                device=device,
+                dtype=torch.int32,
+            )
         )
         expected = torch.empty_strided(
             out_shape, out_stride, device=device, dtype=torch.bfloat16
@@ -1363,11 +1573,12 @@ class TestGroupedMMPPU(InductorTestCase):
     @onlyCUDA
     @dtypes(torch.bfloat16)
     def test_torchtitan_compiled_backward(self, device, dtype):
-        if torch.cuda.get_device_capability(device) != (8, 9):
-            self.skipTest("Requires PPU SM89")
         from torch._inductor import config
-        from torch._inductor.kernel.mm_grouped import Config
+        from torch._inductor.kernel.mm_grouped import Config, is_ppu_sm89
         from torch._inductor.utils import run_and_get_code
+
+        if not is_ppu_sm89(torch.device(device)):
+            self.skipTest("Requires PPU SM89")
 
         k, n, lengths, _ = _TRACE_CASES["deepseek"]
         total, groups = sum(lengths), len(lengths)
