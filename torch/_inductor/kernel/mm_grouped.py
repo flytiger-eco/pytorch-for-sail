@@ -270,6 +270,8 @@ def can_use_triton_kernel(
     scale_result: TensorBox | None,
 ) -> bool:
     if getattr(torch.version, "ppu", None):
+        if mat_a.get_device().type != "cuda":
+            return False
         if not torch.cuda.is_available() or torch.version.hip:
             return False
         capability = torch.cuda.get_device_capability(mat_a.get_device())
@@ -418,6 +420,11 @@ def _tuned_grouped_mm_common(
             g = V.graph.sizevars.check_equals_and_simplify(g1, g2)
             k = V.graph.sizevars.check_equals(k1, k2)
             a_is_2d, b_is_2d = False, False
+
+    if getattr(torch.version, "ppu", None) and V.graph.sizevars.statically_known_equals(
+        g, 0
+    ):
+        return aten_choice.output_node()
 
     if (
         is_nonzero

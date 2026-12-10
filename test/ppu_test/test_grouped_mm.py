@@ -462,11 +462,27 @@ class TestGroupedMMIsolation(TestCase):
         else:
             get_capability.assert_called_once_with()
 
+    @parametrize("available", [False, True])
+    def test_ppu_cpu_capability_gate(self, available):
+        mat_a, mat_b = Mock(), Mock()
+        mat_a.get_device.return_value = torch.device("cpu")
+        with (
+            patch.object(torch.version, "ppu", "13.0", create=True),
+            patch.object(torch.version, "hip", None),
+            patch.object(torch.cuda, "is_available", return_value=available),
+            patch.object(torch.cuda, "get_device_capability") as get_capability,
+        ):
+            self.assertFalse(
+                self.grouped.can_use_triton_kernel(mat_a, mat_b, object(), None, None)
+            )
+        get_capability.assert_not_called()
+
     @parametrize("ppu_version", [None, "13.0"])
     @parametrize("hip_version", [None, "6.0"])
     @parametrize("triton_available", [False, True])
     def test_backend_gate(self, ppu_version, hip_version, triton_available):
         mat_a, mat_b = Mock(), Mock()
+        mat_a.get_device.return_value = torch.device("cuda:1")
         mat_a.get_size.return_value = [17, 128]
         mat_b.get_size.return_value = [128, 65]
         with (
@@ -832,6 +848,136 @@ class TestGroupedMMPPU(InductorTestCase):
         self.assertNotIn("triton_tem_fused", text)
 
     @onlyCUDA
+    @parametrize("triton_only", [False, True])
+    @parametrize("layout", ["ragged_m", "ragged_n", "ragged_k", "batched"])
+    @dtypes(torch.bfloat16)
+    def test_zero_groups(self, device, dtype, triton_only, layout):
+        from torch._inductor import config
+        from torch._inductor.utils import run_and_get_code
+
+        m, n, k = 16, 32, 64
+        a_shape = (m, k) if layout in {"ragged_m", "ragged_k"} else (0, m, k)
+        b_shape = (n, k) if layout in {"ragged_n", "ragged_k"} else (0, n, k)
+        a = torch.empty(a_shape, device=device, dtype=dtype)
+        b = torch.empty(b_shape, device=device, dtype=dtype).transpose(-2, -1)
+        offs = (
+            None
+            if layout == "batched"
+            else torch.empty(0, device=device, dtype=torch.int32)
+        )
+        expected = F.grouped_mm(a, b, offs=offs)
+        compiled = torch.compile(F.grouped_mm, fullgraph=True, dynamic=False)
+        with (
+            config.patch(
+                force_disable_caches=True,
+                max_autotune_gemm=True,
+                max_autotune_gemm_backends="TRITON" if triton_only else "ATEN,TRITON",
+            ),
+            patch("torch._inductor.kernel.mm_grouped.early_config_prune") as prune,
+            patch("torch._inductor.kernel.mm_grouped.create_offsets") as create_offsets,
+            patch(
+                "torch._inductor.kernel.mm_grouped.autotune_select_algorithm"
+            ) as autotune,
+        ):
+            actual, code = run_and_get_code(compiled, a, b, offs=offs)
+        prune.assert_not_called()
+        create_offsets.assert_not_called()
+        autotune.assert_not_called()
+        self.assertEqual(actual.shape, expected.shape)
+        self.assertEqual(actual.stride(), expected.stride())
+        self.assertEqual(actual.dtype, expected.dtype)
+        self.assertEqual(actual.device, expected.device)
+        if actual.numel() == 0:
+            self.assertEqual(actual, expected)
+        text = "\n".join(code)
+        self.assertIn("_grouped_mm(", text)
+        self.assertNotIn("triton_tem_fused", text)
+
+    @onlyCUDA
+    @parametrize("ctas_per_sm", [1, 2, 4])
+    @parametrize("layout", ["ragged_m", "ragged_k"])
+    @dtypes(torch.bfloat16)
+    def test_persistent_multiple_rounds(self, device, dtype, ctas_per_sm, layout):
+        from torch._inductor.utils import get_num_sms
+
+        block_m, block_n = 64, 64
+        max_grid = get_num_sms() * 4
+        m, n, k = block_m * (max_grid + 1) + 1, 65, 128
+        if layout == "ragged_m":
+            lengths = [0, m, 0, m + block_m + 16]
+            a = torch.randn(sum(lengths), k, device=device, dtype=dtype)
+            b = torch.randn(len(lengths), n, k, device=device, dtype=dtype)
+            b = b.transpose(-2, -1)
+            tiles_per_group = [
+                ((length + block_m - 1) // block_m) * ((n + block_n - 1) // block_n)
+                for length in lengths
+            ]
+        else:
+            lengths = [0, 48, 0, 80]
+            a = torch.randn(m, k, device=device, dtype=dtype)
+            b = torch.randn(n, k, device=device, dtype=dtype).t()
+            tiles_per_group = [
+                ((m + block_m - 1) // block_m) * ((n + block_n - 1) // block_n)
+            ] * len(lengths)
+        launch_grid = get_num_sms() * ctas_per_sm
+        self.assertGreater(sum(tiles_per_group), 2 * launch_grid)
+        self.assertGreater(tiles_per_group[1], 2 * launch_grid)
+        self.assertGreater(tiles_per_group[-1], 2 * launch_grid)
+        offs = torch.tensor(lengths, device=device, dtype=torch.int32).cumsum(
+            0, dtype=torch.int32
+        )
+        a_ref, b_ref = a.cpu().double(), b.cpu().double()
+        ref = []
+        start = 0
+        for group, length in enumerate(lengths):
+            end = start + length
+            ref.append(
+                a_ref[start:end] @ b_ref[group]
+                if layout == "ragged_m"
+                else a_ref[:, start:end] @ b_ref[start:end]
+            )
+            start = end
+        expected = (torch.cat(ref) if layout == "ragged_m" else torch.stack(ref)).to(
+            device=device, dtype=dtype
+        )
+        self.check_compiled(a, b, offs, expected, ctas_per_sm, block_m, block_n)
+
+    @onlyCUDA
+    @parametrize("ctas_per_sm", [1, 2, 4])
+    @parametrize("layout", ["ragged_n", "batched"])
+    @parametrize("k", [64, 70])
+    @dtypes(torch.bfloat16)
+    def test_bf16_3d_layouts_and_tails(self, device, dtype, ctas_per_sm, layout, k):
+        m = 17
+        padded_k = (k + 7) // 8 * 8
+        if layout == "ragged_n":
+            lengths = [0, 16, 48, 0, 65]
+            a = torch.randn(len(lengths), m, padded_k, device=device, dtype=dtype)
+            a = a[..., :k]
+            b = torch.randn(sum(lengths), padded_k, device=device, dtype=dtype)[:, :k].t()
+            offs = torch.tensor(lengths, device=device, dtype=torch.int32).cumsum(
+                0, dtype=torch.int32
+            )
+            a_ref, b_ref = a.cpu().double(), b.cpu().double()
+            ref = []
+            start = 0
+            for group, length in enumerate(lengths):
+                end = start + length
+                ref.append(a_ref[group] @ b_ref[:, start:end])
+                start = end
+            expected = torch.cat(ref, dim=1)
+        else:
+            g, n = 3, 65
+            a = torch.randn(g, m, padded_k, device=device, dtype=dtype)[..., :k]
+            b = torch.randn(g, n, padded_k, device=device, dtype=dtype)[..., :k]
+            b = b.transpose(-2, -1)
+            offs = None
+            expected = a.cpu().double() @ b.cpu().double()
+        self.check_compiled(
+            a, b, offs, expected.to(device=device, dtype=dtype), ctas_per_sm
+        )
+
+    @onlyCUDA
     @parametrize("ctas_per_sm", [1, 2, 4])
     @parametrize("k_stride", [1, 2])
     @parametrize("empty_groups", [False, True])
@@ -883,6 +1029,8 @@ class TestGroupedMMPPU(InductorTestCase):
     @dtypes(torch.bfloat16)
     def test_torchtitan_trace(self, device, dtype, model, role):
         k, n, forward_lengths, backward_lengths = _TRACE_CASES[model]
+        if role == "activation_gradient":
+            k, n = n, k
         lengths = forward_lengths if role == "forward" else backward_lengths
         total, groups = sum(lengths), len(lengths)
         if role == "weight_gradient":
@@ -896,6 +1044,11 @@ class TestGroupedMMPPU(InductorTestCase):
         b = torch.empty_strided(b_shape, b_stride, device=device, dtype=dtype)
         a.normal_(0, 0.05)
         b.normal_(0, 0.05)
+        if role == "activation_gradient":
+            self.assertEqual(a.shape, (total, _TRACE_CASES[model][1]))
+            self.assertEqual(
+                b.shape, (groups, _TRACE_CASES[model][1], _TRACE_CASES[model][0])
+            )
         offs = torch.tensor(lengths, device=device, dtype=torch.int32).cumsum(
             0, dtype=torch.int32
         )
@@ -988,8 +1141,48 @@ class TestGroupedMMPPU(InductorTestCase):
         self.assertEqual(b.grad, b_ref.grad, atol=0.02, rtol=0.02)
 
 
+@unittest.skipIf(
+    not (getattr(torch.version, "ppu", None) and TEST_CUDA and has_triton()),
+    "Requires PPU and Triton",
+)
+class TestGroupedMMCPU(InductorTestCase):
+    @dtypes(torch.bfloat16)
+    def test_cpu_triton_backend(self, device, dtype):
+        from torch._inductor import config
+        from torch._inductor.utils import run_and_get_code
+
+        a = torch.randn(16, 64, device=device, dtype=dtype)
+        b = torch.randn(2, 32, 64, device=device, dtype=dtype).transpose(-2, -1)
+        offs = torch.tensor([8, 16], device=device, dtype=torch.int32)
+        expected = torch.cat(
+            [a[:8].double() @ b[0].double(), a[8:].double() @ b[1].double()]
+        )
+        get_capability = torch.cuda.get_device_capability
+
+        def checked_capability(device=None):
+            if isinstance(device, torch.device):
+                self.assertNotEqual(device.type, "cpu")
+            return get_capability(device)
+
+        compiled = torch.compile(F.grouped_mm, fullgraph=True, dynamic=False)
+        with (
+            config.patch(
+                force_disable_caches=True,
+                cpu_backend="triton",
+                max_autotune_gemm=True,
+                max_autotune_gemm_backends="ATEN,TRITON",
+            ),
+            patch.object(torch.cuda, "get_device_capability", checked_capability),
+        ):
+            actual, code = run_and_get_code(compiled, a, b, offs=offs)
+        self.assertEqual(actual, expected.to(dtype=dtype), atol=0.125, rtol=0.01)
+        self.assertIn("_grouped_mm(", "\n".join(code))
+        self.assertNotIn("triton_tem_fused", "\n".join(code))
+
+
 instantiate_parametrized_tests(TestGroupedMMIsolation)
 instantiate_device_type_tests(TestGroupedMMPPU, globals(), only_for="cuda")
+instantiate_device_type_tests(TestGroupedMMCPU, globals(), only_for="cpu")
 
 if __name__ == "__main__":
     run_tests()
