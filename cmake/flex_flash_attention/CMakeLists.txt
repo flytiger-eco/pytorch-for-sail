@@ -85,7 +85,11 @@ target_include_directories(flex_flash_attention_lib PRIVATE
   "${TORCH_SRC_DIR}/csrc/api/include" "${CMAKE_BINARY_DIR}"
   ${CUDA_TOOLKIT_INCLUDE})
 # Reuse the parent CXX/CUDA launchers, including USE_CCACHE, without creating a separate process pool.
+set(_fa_cuda_launcher "${CMAKE_COMMAND};-E;env;HGGC_ENABLE_COMPRESS=1")
+if(NOT "${CMAKE_CUDA_COMPILER_LAUNCHER}" STREQUAL "")
+  string(APPEND _fa_cuda_launcher ";${CMAKE_CUDA_COMPILER_LAUNCHER}")
+endif()
 set_property(TARGET flex_flash_attention_lib PROPERTY CUDA_COMPILER_LAUNCHER
-  "${CMAKE_COMMAND};-E;env;HGGC_ENABLE_COMPRESS=1;${CMAKE_CUDA_COMPILER_LAUNCHER}")
+  "${_fa_cuda_launcher}")
 add_dependencies(flex_flash_attention_lib
   ATEN_CPU_FILES_GEN_TARGET ATEN_CUDA_FILES_GEN_TARGET generate-torch-sources)

@@ -39,7 +39,8 @@ class TestPPUElementwiseLauncher(TestCase):
         self.env = os.environ.copy()
         for name in ("CCACHE_PREFIX", "CCACHE_EXTRAFILES", "CCACHE_DEPEND",
                      "PPU_ELEMENTWISE_CACHE_MISS", "PPU_TEST_COMPILER_EXIT",
-                     "PPU_TEST_DUPLICATE_DEPENDENCIES"):
+                     "PPU_TEST_DUPLICATE_DEPENDENCIES", "HGGC_ENABLE_COMPRESS",
+                     "PPU_TEST_CHAIN"):
             self.env.pop(name, None)
         self.env["TMPDIR"] = str(self.root)
         self.env["PPU_TEST_EVENTS"] = str(self.log)
@@ -52,7 +53,8 @@ import sys
 
 name = Path(sys.argv[0]).name
 args = sys.argv[1:]
-keys = ("CCACHE_PREFIX", "CCACHE_DEPEND", "CCACHE_EXTRAFILES")
+keys = ("CCACHE_PREFIX", "CCACHE_DEPEND", "CCACHE_EXTRAFILES",
+        "HGGC_ENABLE_COMPRESS", "PPU_TEST_CHAIN")
 with open(os.environ["PPU_TEST_EVENTS"], "a") as log:
     log.write(json.dumps({"name": name, "args": args,
                           "env": {key: os.environ.get(key) for key in keys}}) + "\n")
@@ -258,6 +260,59 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/launcher.txt" "${{launcher}}")
                                 text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([event["name"] for event in self.events()], ["sccache", "nvcc"])
+
+    @parametrize("mode", ["unset", "empty", "ccache", "chain"])
+    @parametrize("compiler_exit", [0, 7])
+    def test_configure_ffa_launcher(self, mode, compiler_exit):
+        parent = []
+        if mode == "ccache":
+            parent = [str(self.root / "ccache")]
+        elif mode == "chain":
+            parent = [self.cmake, "-E", "env", "PPU_TEST_CHAIN=value with spaces",
+                      str(self.root / "ccache")]
+        setting = 'unset(CMAKE_CUDA_COMPILER_LAUNCHER CACHE)\n'
+        if mode == "unset":
+            setting += 'unset(CMAKE_CUDA_COMPILER_LAUNCHER)'
+        else:
+            setting += f'set(CMAKE_CUDA_COMPILER_LAUNCHER "{";".join(parent)}")'
+        source = self.root / "ffa_configure"
+        source.mkdir()
+        (source / "fixture.cpp").write_text("int fixture;\n")
+        (source / "CMakeLists.txt").write_text(f'''
+cmake_minimum_required(VERSION 3.27)
+project(ppu_ffa_launcher LANGUAGES CXX)
+{setting}
+function(torch_ffa_build_metadata module_dir)
+  set(_fa_sources "${{CMAKE_CURRENT_SOURCE_DIR}}/fixture.cpp" PARENT_SCOPE)
+endfunction()
+add_custom_target(ATEN_CPU_FILES_GEN_TARGET)
+add_custom_target(ATEN_CUDA_FILES_GEN_TARGET)
+add_custom_target(generate-torch-sources)
+include("{self.source}/cmake/flex_flash_attention/CMakeLists.txt")
+get_target_property(launcher flex_flash_attention_lib CUDA_COMPILER_LAUNCHER)
+file(WRITE "${{CMAKE_BINARY_DIR}}/launcher.txt" "${{launcher}}")
+''')
+        build = self.root / "ffa_build"
+        result = subprocess.run([self.cmake, "-S", str(source), "-B", str(build)],
+                                env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        command = (build / "launcher.txt").read_text().split(";")
+        self.assertEqual(command, [self.cmake, "-E", "env", "HGGC_ENABLE_COMPRESS=1",
+                                   *parent])
+        self.assertNotIn("", command)
+        args = ["-c", "source with spaces.cu", "-DPPU_VALUE=a;b"]
+        self.env["PPU_TEST_COMPILER_EXIT"] = str(compiler_exit)
+        result = subprocess.run([*command, str(self.root / "nvcc"), *args],
+                                env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, compiler_exit, result.stderr)
+        events = self.events()
+        self.assertEqual([event["name"] for event in events],
+                         ["ccache", "nvcc"] if parent else ["nvcc"])
+        self.assertEqual(events[-1]["args"], args)
+        for event in events:
+            self.assertEqual(event["env"]["HGGC_ENABLE_COMPRESS"], "1")
+            self.assertEqual(event["env"]["PPU_TEST_CHAIN"],
+                             "value with spaces" if mode == "chain" else None)
 
 
 instantiate_parametrized_tests(TestPPUElementwiseLauncher)
