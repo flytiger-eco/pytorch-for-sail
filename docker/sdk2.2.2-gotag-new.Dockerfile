@@ -1,5 +1,5 @@
 t-head-new
-# PyTorch-for-SAIL 2.14.1 runtime environment on T-Head SAIL SDK v2.2.2 (hggcrt3).
+# PyTorch-for-SAIL 2.14.1 runtime environment on SAIL SDK v2.2.2 .
 
 ARG BASE_IMAGE=pkg.flytiger-eco.com/docker_release/ppu:sdk2.2.2-cuda13.0-ubuntu24-py312-20261210
 FROM ${BASE_IMAGE}
