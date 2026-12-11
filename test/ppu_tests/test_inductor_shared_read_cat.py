@@ -443,6 +443,34 @@ class SharedReadCatTests(TestCase):
         self.assertEqual(kernels, old_kernels)
 
     @requires_gpu_and_triton
+    def test_branch_local_realized_producer_preserves_rounding(self):
+        # A realized producer read by only one cat branch also carries a BF16
+        # rounding boundary; the admission guard must inspect both branches'
+        # reads, not just the shared ones (PR193/PR194 counterexample).
+        def fn(x, a0, a1, a2, a3, a4):
+            s = a0 * 1.125 + a1 + a2 + a3 + a4
+            return torch.cat((x + s, x * 2), 0).float(), s
+
+        for shape in ((1024,), (17, 1024)):
+            with self.subTest(shape=shape):
+                x = torch.ones(shape, dtype=torch.bfloat16, device=DEVICE)
+                a0 = torch.full(
+                    shape, 1.0078125, dtype=torch.bfloat16, device=DEVICE
+                )
+                zeros = [
+                    torch.zeros(shape, dtype=torch.bfloat16, device=DEVICE)
+                    for _ in range(4)
+                ]
+                args = (x, a0, *zeros)
+                result, code, kernels = self.compile_cat(fn, args)
+                reference, old_code, old_kernels = self.compile_cat(
+                    fn, args, force_pointwise=True
+                )
+                self.assert_same_bits(result[0], reference[0])
+                self.assert_same_bits(result[1], reference[1])
+                self.assertEqual(kernels, old_kernels)
+
+    @requires_gpu_and_triton
     def test_fallbacks(self):
         x, y, b = T(17, 33), T(17, 33), T(33)
 
