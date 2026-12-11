@@ -138,6 +138,12 @@ def _cat_read_patterns_compatible(
         if len(producer_patterns) > 1:
             return False
         patterns.append(producer_patterns)
+    if not config.loop_ordering_after_fusion and (patterns[0] or patterns[1]):
+        # Without post-fusion loop reordering, branches whose reads differ in
+        # multiplicity can pick divergent loop orders and fail to fuse into a
+        # single slice-writer kernel (a regression vs the plain pointwise cat).
+        # Conservatively reject non-contiguous read patterns in that mode.
+        return False
     return patterns[0] == patterns[1]
 
 
@@ -198,6 +204,15 @@ def _cat_inputs_share_read(inputs: Sequence[TensorBox]) -> bool:
         if len(read_names) + len(producers) > config.max_fusion_unique_io_buffers:
             return False
     common_reads = reads[0] & reads[1]
+    # A shared producer that the baseline materializes via realize-on-reuse
+    # carries a dtype-rounding boundary (e.g. an FP32-computed value stored as
+    # BF16). Fusing it into the shared-read cat kernel would recompute it in
+    # FP32 and drop that rounding, changing results bit-for-bit. Reject such
+    # already-realized computed producers to preserve the materialization.
+    for dep in common_reads:
+        buf = V.graph.name_to_buffer.get(getattr(dep, "name", None))
+        if isinstance(buf, ir.ComputedBuffer):
+            return False
     if not any(
         isinstance(dep, MemoryDep)
         and not dep.is_indirect()
