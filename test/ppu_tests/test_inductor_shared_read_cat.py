@@ -129,6 +129,62 @@ class SharedReadCatTests(TestCase):
         self.assertEqual(kernels, old_kernels)
 
     @requires_gpu_and_triton
+    def test_branch_local_realized_producer_preserves_rounding(self):
+        # A realized producer read by only one cat branch also carries a BF16
+        # rounding boundary; the admission guard must inspect both branches'
+        # reads, not just the shared ones (PR193/PR194 counterexample).
+        def fn(x, a0, a1, a2, a3, a4):
+            s = a0 * 1.125 + a1 + a2 + a3 + a4
+            return torch.cat((x + s, x * 2), 0).float(), s
+
+        for shape in ((1024,), (17, 1024)):
+            with self.subTest(shape=shape):
+                x = torch.ones(shape, dtype=torch.bfloat16, device=DEVICE)
+                a0 = torch.full(
+                    shape, 1.0078125, dtype=torch.bfloat16, device=DEVICE
+                )
+                zeros = [
+                    torch.zeros(shape, dtype=torch.bfloat16, device=DEVICE)
+                    for _ in range(4)
+                ]
+                args = (x, a0, *zeros)
+                result, code, kernels = self.compile_cat(fn, args)
+                reference, old_code, old_kernels = self.compile_cat(
+                    fn, args, force_pointwise=True
+                )
+                self.assert_same_bits(result[0], reference[0])
+                self.assert_same_bits(result[1], reference[1])
+                self.assertEqual(kernels, old_kernels)
+
+    @requires_gpu_and_triton
+    def test_tuple_valued_cat_inputs_fallback(self):
+        # A post-grad pass may rewrite cat inputs to a tuple, but
+        # ConcatKernel.create only accepts lists; admission must reject such
+        # inputs so the working pointwise path handles them (PR130
+        # counterexample).
+        import torch._inductor.compile_fx as compile_fx
+
+        def fn(x):
+            return torch.cat([x + 1, x * 2], -1).to(torch.float16)
+
+        original = compile_fx.post_grad_passes
+
+        def tupleizing_passes(gm, is_inference=False):
+            original(gm, is_inference)
+            for node in gm.graph.nodes:
+                if node.target == torch.ops.aten.cat.default:
+                    node.args = (tuple(node.args[0]),) + tuple(node.args[1:])
+
+        args = (T(17, 1024),)
+        with patch.object(compile_fx, "post_grad_passes", tupleizing_passes):
+            result, code, kernels = self.compile_cat(fn, args)
+            reference, old_code, old_kernels = self.compile_cat(
+                fn, args, force_pointwise=True
+            )
+        self.assert_same_bits(result, reference)
+        self.assertEqual(kernels, old_kernels)
+
+    @requires_gpu_and_triton
     def test_fallbacks(self):
         x, y, b = T(17, 33), T(17, 33), T(33)
 

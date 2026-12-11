@@ -155,8 +155,10 @@ def _cat_inputs_share_read(inputs: Sequence[TensorBox]) -> bool:
     ):
         return False
     fx_inputs = V.current_node.args[0]
-    # Padding may invoke cat with a non-cat current FX node.
-    if not isinstance(fx_inputs, (list, tuple)):
+    # Padding may invoke cat with a non-cat current FX node. ConcatKernel.create
+    # also asserts a list, so reject tuple-valued inputs that a post-grad pass
+    # may have produced and let the pointwise path handle them.
+    if not isinstance(fx_inputs, list):
         return False
     if not all(
         len(node.users) == 1
@@ -195,12 +197,13 @@ def _cat_inputs_share_read(inputs: Sequence[TensorBox]) -> bool:
         if len(read_names) + len(producers) > config.max_fusion_unique_io_buffers:
             return False
     common_reads = reads[0] & reads[1]
-    # A shared producer that the baseline materializes via realize-on-reuse
-    # carries a dtype-rounding boundary (e.g. an FP32-computed value stored as
-    # BF16). Fusing it into the shared-read cat kernel would recompute it in
-    # FP32 and drop that rounding, changing results bit-for-bit. Reject such
-    # already-realized computed producers to preserve the materialization.
-    for dep in common_reads:
+    # A producer that the baseline materializes via realize-on-reuse carries a
+    # dtype-rounding boundary (e.g. an FP32-computed value stored as BF16).
+    # Fusing it into the shared-read cat kernel would recompute it in FP32 and
+    # drop that rounding, changing results bit-for-bit. Reject already-realized
+    # computed producers across both branches' reads, including branch-local
+    # ones, to preserve the materialization.
+    for dep in reads[0] | reads[1]:
         buf = V.graph.name_to_buffer.get(getattr(dep, "name", None))
         if isinstance(buf, ir.ComputedBuffer):
             return False
