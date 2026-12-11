@@ -15,10 +15,9 @@ ARG SAIL_PACKAGES="\
     torch==2.14.1+v0.1.0.ppu2.2.2"
 
 ARG PCCL_VERSION=2.2.3
-ARG PCCL_HGGCRT=hggcrt3
 ARG PCCL_OS=ubuntu2404
-ARG PCCL_TARBALL=pccl_${PCCL_HGGCRT}_${PCCL_OS}-v${PCCL_VERSION}.tar.gz
-ARG PCCL_URL=https://download.t-head.cn/artifactory/ptgai-generic-release/COMM/v${PCCL_VERSION}/${PCCL_TARBALL}
+ARG PCCL_TARBALL=nccl-2.27.3-v13_${PCCL_OS}_sdk-v${PCCL_VERSION}.tar.gz
+ARG PCCL_URL=https://pkg.flytiger-eco.com/artifactory/generic-local/NCCL/v${PCCL_VERSION}/${PCCL_TARBALL}
 
 LABEL org.opencontainers.image.title="PyTorch-for-SAIL SDK v2.2.2 runtime" \
       org.opencontainers.image.description="PyTorch-for-SAIL 2.14.1 with triton and PCCL ${PCCL_VERSION}"
@@ -55,7 +54,7 @@ RUN set -eux; \
     elif [ -f "${PCCL_INCLUDE_DIR}/pccl.h" ] && [ -e "${PCCL_LIB_DIR}/libpccl.so" ]; then \
         echo "PCCL: using the copy bundled in the base image"; \
     else \
-        echo "ERROR: no PCCL; pass --build-arg PCCL_URL=<${PCCL_TARBALL} link from https://developer.t-head.cn/download/index.html>" >&2; \
+        echo "ERROR: no PCCL; pass --build-arg" >&2; \
         exit 1; \
     fi; \
     test -f "${PCCL_INCLUDE_DIR}/pccl.h"; \
