@@ -1,0 +1,435 @@
+name: ppu-model-perf-890
+
+on:
+  workflow_dispatch:
+  # Weekly: Sat 04:00 Beijing / Fri 20:00 UTC.
+  schedule:
+    - cron: "0 20 * * 5"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  IMAGE: pkg.flytiger-eco.com/docker_release/ppu:sdk2.2.2-cuda13.0-ubuntu24-py312-20261210
+  NAMESPACE: ppu-sched
+  HOST_VOLUMES: "/nas_aisw:/nas_aisw,/wl_nas:/mnt/wl_nas"
+  SOURCE_DIR: /workspace/source
+  NODE_SELECTOR: "board-type=ZW-M890P"
+  PIP_INDEX: https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple
+  TRITON_VERSION: "3.8.0"
+  HF_HOME: "/nas_aisw/huggingface"
+  TORCHBENCHPATH: "/nas_aisw/torchbench"
+  WHEEL_DIR_REL: .ci/ppu/wheelhouse
+
+jobs:
+  build:
+    uses: ./.github/workflows/_ppu_build.yml
+    with:
+      board: "890"
+      upload-wheel: true
+
+  model-perf-huggingface:
+    name: "ppu-model-perf huggingface (890P single-PPU)"
+    needs: build
+    runs-on: k8s-runner-group-cpu-flytiger
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 660
+
+    steps:
+      - name: Checkout PyTorch
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+
+      - name: Wait before retry (checkout 1)
+        if: steps.checkout.outcome == 'failure'
+        run: sleep 15
+
+      - name: Checkout PyTorch (retry 1)
+        id: checkout-retry-1
+        if: steps.checkout.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+
+      - name: Wait before retry (checkout 2)
+        if: steps.checkout.outcome == 'failure' && steps.checkout-retry-1.outcome == 'failure'
+        run: sleep 15
+
+      - name: Checkout PyTorch (retry 2)
+        if: steps.checkout.outcome == 'failure' && steps.checkout-retry-1.outcome == 'failure'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+
+      - name: Download wheel artifact
+        id: download-wheel
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact-name }}
+          path: ${{ env.WHEEL_DIR_REL }}
+
+      - name: Clean before retry (1)
+        if: steps.download-wheel.outcome == 'failure'
+        env:
+          WHEEL_DIR: ${{ env.WHEEL_DIR_REL }}
+        run: |
+          rm -rf "${WHEEL_DIR}"
+          # Wait for proxy/DNS recovery.
+          sleep 30
+
+      - name: Download wheel artifact (retry 1)
+        id: download-wheel-retry-1
+        if: steps.download-wheel.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact-name }}
+          path: ${{ env.WHEEL_DIR_REL }}
+
+      - name: Clean before retry (2)
+        if: steps.download-wheel.outcome == 'failure' && steps.download-wheel-retry-1.outcome == 'failure'
+        env:
+          WHEEL_DIR: ${{ env.WHEEL_DIR_REL }}
+        run: |
+          rm -rf "${WHEEL_DIR}"
+          sleep 60
+
+      - name: Download wheel artifact (retry 2)
+        if: steps.download-wheel.outcome == 'failure' && steps.download-wheel-retry-1.outcome == 'failure'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact-name }}
+          path: ${{ env.WHEEL_DIR_REL }}
+
+      - name: Verify wheel
+        env:
+          WHEEL_DIR: ${{ env.WHEEL_DIR_REL }}
+          BUILD_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          CONFIG_LABEL: huggingface
+        run: |
+          count=0
+          wheel=""
+          for f in "${WHEEL_DIR}"/torch-*.whl; do
+            # Skip unmatched globs in POSIX sh.
+            [ -e "$f" ] || continue
+            count=$((count + 1))
+            wheel="$f"
+          done
+          if [ "$count" -ne 1 ]; then
+            echo "::error::Expected one torch wheel in ${WHEEL_DIR}; found ${count}"
+            ls -la "${WHEEL_DIR}" 2>/dev/null || echo "(directory missing)"
+            exit 1
+          fi
+          wheel_name=$(basename "$wheel")
+          echo "[wheel] ${wheel_name} ($(du -h "$wheel" | cut -f1))"
+          {
+            echo "### Test wheel (${CONFIG_LABEL})"
+            echo ""
+            echo "- Wheel: \`${wheel_name}\`"
+            echo "- Build: ${BUILD_RUN_URL}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Drop Git metadata for NAS staging
+        run: rm -rf .git
+
+      - name: "890P (1 PPU) dynamo benchmark: huggingface"
+        uses: flytiger-eco/shared-workflows/cluster-task@main
+        with:
+          nnodes: 0
+          nproc_per_node: 1
+          node_selector: ${{ env.NODE_SELECTOR }}
+          host_volumes: ${{ env.HOST_VOLUMES }}
+          image: ${{ env.IMAGE }}
+          namespace: ${{ env.NAMESPACE }}
+          source_dir: ${{ env.SOURCE_DIR }}
+          timeout_minutes: 600
+          command: |
+            WHEEL_DIR="${{ env.SOURCE_DIR }}/${{ env.WHEEL_DIR_REL }}" \
+            SDK_INSTALL_DIR="/usr/local" \
+            PIP_INDEX="${{ env.PIP_INDEX }}" \
+            TRITON_INDEX="${{ env.PIP_INDEX }}" \
+            TRITON_VERSION="${{ env.TRITON_VERSION }}" \
+            HF_HOME="${{ env.HF_HOME }}" \
+            TORCHBENCHPATH="${{ env.TORCHBENCHPATH }}" \
+            BENCH_CONFIG="huggingface" \
+            bash ${{ env.SOURCE_DIR }}/.ci/ppu/model_perf_test.sh
+
+  model-perf-timm:
+    name: "ppu-model-perf timm_models (890P single-PPU)"
+    needs: build
+    runs-on: k8s-runner-group-cpu-flytiger
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 660
+
+    steps:
+      - name: Checkout PyTorch
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+
+      - name: Wait before retry (checkout 1)
+        if: steps.checkout.outcome == 'failure'
+        run: sleep 15
+
+      - name: Checkout PyTorch (retry 1)
+        id: checkout-retry-1
+        if: steps.checkout.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+
+      - name: Wait before retry (checkout 2)
+        if: steps.checkout.outcome == 'failure' && steps.checkout-retry-1.outcome == 'failure'
+        run: sleep 15
+
+      - name: Checkout PyTorch (retry 2)
+        if: steps.checkout.outcome == 'failure' && steps.checkout-retry-1.outcome == 'failure'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+
+      - name: Download wheel artifact
+        id: download-wheel
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact-name }}
+          path: ${{ env.WHEEL_DIR_REL }}
+
+      - name: Clean before retry (1)
+        if: steps.download-wheel.outcome == 'failure'
+        env:
+          WHEEL_DIR: ${{ env.WHEEL_DIR_REL }}
+        run: |
+          rm -rf "${WHEEL_DIR}"
+          sleep 30
+
+      - name: Download wheel artifact (retry 1)
+        id: download-wheel-retry-1
+        if: steps.download-wheel.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact-name }}
+          path: ${{ env.WHEEL_DIR_REL }}
+
+      - name: Clean before retry (2)
+        if: steps.download-wheel.outcome == 'failure' && steps.download-wheel-retry-1.outcome == 'failure'
+        env:
+          WHEEL_DIR: ${{ env.WHEEL_DIR_REL }}
+        run: |
+          rm -rf "${WHEEL_DIR}"
+          sleep 60
+
+      - name: Download wheel artifact (retry 2)
+        if: steps.download-wheel.outcome == 'failure' && steps.download-wheel-retry-1.outcome == 'failure'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact-name }}
+          path: ${{ env.WHEEL_DIR_REL }}
+
+      - name: Verify wheel
+        env:
+          WHEEL_DIR: ${{ env.WHEEL_DIR_REL }}
+          BUILD_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          CONFIG_LABEL: timm_models
+        run: |
+          count=0
+          wheel=""
+          for f in "${WHEEL_DIR}"/torch-*.whl; do
+            [ -e "$f" ] || continue
+            count=$((count + 1))
+            wheel="$f"
+          done
+          if [ "$count" -ne 1 ]; then
+            echo "::error::Expected one torch wheel in ${WHEEL_DIR}; found ${count}"
+            ls -la "${WHEEL_DIR}" 2>/dev/null || echo "(directory missing)"
+            exit 1
+          fi
+          wheel_name=$(basename "$wheel")
+          echo "[wheel] ${wheel_name} ($(du -h "$wheel" | cut -f1))"
+          {
+            echo "### Test wheel (${CONFIG_LABEL})"
+            echo ""
+            echo "- Wheel: \`${wheel_name}\`"
+            echo "- Build: ${BUILD_RUN_URL}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Drop Git metadata for NAS staging
+        run: rm -rf .git
+
+      - name: "890P (1 PPU) dynamo benchmark: timm_models"
+        uses: flytiger-eco/shared-workflows/cluster-task@main
+        with:
+          nnodes: 0
+          nproc_per_node: 1
+          node_selector: ${{ env.NODE_SELECTOR }}
+          host_volumes: ${{ env.HOST_VOLUMES }}
+          image: ${{ env.IMAGE }}
+          namespace: ${{ env.NAMESPACE }}
+          source_dir: ${{ env.SOURCE_DIR }}
+          timeout_minutes: 600
+          command: |
+            WHEEL_DIR="${{ env.SOURCE_DIR }}/${{ env.WHEEL_DIR_REL }}" \
+            SDK_INSTALL_DIR="/usr/local" \
+            PIP_INDEX="${{ env.PIP_INDEX }}" \
+            TRITON_INDEX="${{ env.PIP_INDEX }}" \
+            TRITON_VERSION="${{ env.TRITON_VERSION }}" \
+            HF_HOME="${{ env.HF_HOME }}" \
+            TORCHBENCHPATH="${{ env.TORCHBENCHPATH }}" \
+            BENCH_CONFIG="timm_models" \
+            bash ${{ env.SOURCE_DIR }}/.ci/ppu/model_perf_test.sh
+
+  model-perf-cachebench:
+    name: "ppu-model-perf cachebench (890P single-PPU)"
+    needs: build
+    runs-on: k8s-runner-group-cpu-flytiger
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 660
+
+    steps:
+      - name: Checkout PyTorch
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+
+      - name: Wait before retry (checkout 1)
+        if: steps.checkout.outcome == 'failure'
+        run: sleep 15
+
+      - name: Checkout PyTorch (retry 1)
+        id: checkout-retry-1
+        if: steps.checkout.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+
+      - name: Wait before retry (checkout 2)
+        if: steps.checkout.outcome == 'failure' && steps.checkout-retry-1.outcome == 'failure'
+        run: sleep 15
+
+      - name: Checkout PyTorch (retry 2)
+        if: steps.checkout.outcome == 'failure' && steps.checkout-retry-1.outcome == 'failure'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+
+      - name: Download wheel artifact
+        id: download-wheel
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact-name }}
+          path: ${{ env.WHEEL_DIR_REL }}
+
+      - name: Clean before retry (1)
+        if: steps.download-wheel.outcome == 'failure'
+        env:
+          WHEEL_DIR: ${{ env.WHEEL_DIR_REL }}
+        run: |
+          rm -rf "${WHEEL_DIR}"
+          sleep 30
+
+      - name: Download wheel artifact (retry 1)
+        id: download-wheel-retry-1
+        if: steps.download-wheel.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact-name }}
+          path: ${{ env.WHEEL_DIR_REL }}
+
+      - name: Clean before retry (2)
+        if: steps.download-wheel.outcome == 'failure' && steps.download-wheel-retry-1.outcome == 'failure'
+        env:
+          WHEEL_DIR: ${{ env.WHEEL_DIR_REL }}
+        run: |
+          rm -rf "${WHEEL_DIR}"
+          sleep 60
+
+      - name: Download wheel artifact (retry 2)
+        if: steps.download-wheel.outcome == 'failure' && steps.download-wheel-retry-1.outcome == 'failure'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact-name }}
+          path: ${{ env.WHEEL_DIR_REL }}
+
+      - name: Verify wheel
+        env:
+          WHEEL_DIR: ${{ env.WHEEL_DIR_REL }}
+          BUILD_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          CONFIG_LABEL: cachebench
+        run: |
+          count=0
+          wheel=""
+          for f in "${WHEEL_DIR}"/torch-*.whl; do
+            [ -e "$f" ] || continue
+            count=$((count + 1))
+            wheel="$f"
+          done
+          if [ "$count" -ne 1 ]; then
+            echo "::error::Expected one torch wheel in ${WHEEL_DIR}; found ${count}"
+            ls -la "${WHEEL_DIR}" 2>/dev/null || echo "(directory missing)"
+            exit 1
+          fi
+          wheel_name=$(basename "$wheel")
+          echo "[wheel] ${wheel_name} ($(du -h "$wheel" | cut -f1))"
+          {
+            echo "### Test wheel (${CONFIG_LABEL})"
+            echo ""
+            echo "- Wheel: \`${wheel_name}\`"
+            echo "- Build: ${BUILD_RUN_URL}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Drop Git metadata for NAS staging
+        run: rm -rf .git
+
+      - name: "890P (1 PPU) dynamo benchmark: cachebench"
+        uses: flytiger-eco/shared-workflows/cluster-task@main
+        with:
+          nnodes: 0
+          nproc_per_node: 1
+          node_selector: ${{ env.NODE_SELECTOR }}
+          host_volumes: ${{ env.HOST_VOLUMES }}
+          image: ${{ env.IMAGE }}
+          namespace: ${{ env.NAMESPACE }}
+          source_dir: ${{ env.SOURCE_DIR }}
+          timeout_minutes: 600
+          command: |
+            WHEEL_DIR="${{ env.SOURCE_DIR }}/${{ env.WHEEL_DIR_REL }}" \
+            SDK_INSTALL_DIR="/usr/local" \
+            PIP_INDEX="${{ env.PIP_INDEX }}" \
+            TRITON_INDEX="${{ env.PIP_INDEX }}" \
+            TRITON_VERSION="${{ env.TRITON_VERSION }}" \
+            HF_HOME="${{ env.HF_HOME }}" \
+            TORCHBENCHPATH="${{ env.TORCHBENCHPATH }}" \
+            BENCH_CONFIG="cachebench" \
+            bash ${{ env.SOURCE_DIR }}/.ci/ppu/model_perf_test.sh

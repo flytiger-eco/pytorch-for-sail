@@ -1,0 +1,108 @@
+name: Nightly Build Pytorch
+
+on:
+  schedule:
+    # Daily: 11:30 UTC / 19:30 Beijing.
+    - cron: '30 11 * * *'
+  workflow_dispatch:
+    inputs:
+      package_name:
+        description: 'Package to build and upload'
+        required: false
+        type: string
+        default: torch
+      framework:
+        description: 'Dependent framework, e.g. torch'
+        required: false
+        type: string
+        default: ''
+      python_versions:
+        description: 'JSON array; allowed values: 38, 310, 312'
+        required: false
+        type: string
+        default: '["312"]'
+      os_versions:
+        description: 'JSON array; allowed values: ubuntu2004, ubuntu2204, ubuntu2404, alios7u2'
+        required: false
+        type: string
+        default: '["ubuntu2404"]'
+      runtime_versions:
+        description: 'JSON array; allowed HGGCRT versions: 13.0.0'
+        required: false
+        type: string
+        default: '["13.0.0"]'
+      torch_versions:
+        description: 'JSON array; allowed values: 2.10.0, 2.11.0; [""] skips Torch installation'
+        required: false
+        type: string
+        default: '[""]'
+      sdk_versions:
+        description: 'JSON array; allowed values: 2.1.1, 2.2.1'
+        required: false
+        type: string
+        default: '["2.2.1"]'
+      branch:
+        description: 'Source ref; defaults to the triggering commit'
+        required: false
+        type: string
+      package_version:
+        description: 'Upload version/directory prefix; wheel version is unchanged'
+        required: false
+        type: string
+        default: '2.14.1'
+      package_edition:
+        description: 'Artifactory edition; default oe'
+        required: false
+        type: string
+        default: oe
+      package_type:
+        description: 'Artifactory type; default pypi'
+        required: false
+        type: string
+        default: pypi
+      runs_on:
+        description: 'Runner label or JSON array of labels'
+        required: false
+        type: string
+        default: x86-ubuntu2404-8-32
+      build_command:
+        description: 'Trusted Bash command override; empty uses the default'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: nightly-build-${{ inputs.branch || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    uses: flytiger-eco/shared-workflows/.github/workflows/nightly-build.yml@main
+    secrets:
+      template_token: ${{ secrets.TEMPLATE_TOKEN }}
+      release_username: ${{ secrets.RELEASE_USERNAME }}
+      release_token: ${{ secrets.RELEASE_TOKEN }}
+    with:
+      # Match scheduled defaults to manual runs.
+      package_name: ${{ inputs.package_name || 'torch' }}
+      framework: ${{ inputs.framework || '' }}
+      template_repository: flytiger-eco/shared-workflows
+      template_ref: main
+      runs_on: ${{ inputs.runs_on || 'x86-ubuntu2404-64-256' }}
+      python_versions: ${{ inputs.python_versions || '["312"]' }}
+      os_versions: ${{ inputs.os_versions || '["ubuntu2404"]' }}
+      runtime_versions: ${{ inputs.runtime_versions || '["13.0.0"]' }}
+      torch_versions: ${{ inputs.torch_versions || '[""]' }}
+      sdk_versions: ${{ inputs.sdk_versions || '["2.2.1"]' }}
+      branch: ${{ inputs.branch || '' }}
+      package_version: ${{ inputs.package_version || '2.14.1' }}
+      package_edition: ${{ inputs.package_edition || 'oe' }}
+      package_type: ${{ inputs.package_type || 'pypi' }}
+      build_command: |
+        ${{ inputs.build_command || 'unset PIP_INDEX_URL
+        export REPO_DIR="$PWD"
+        export TORCH_CUDA_ARCH_LIST="8.0a;8.9"
+        bash .ci/ppu/build_wheel.sh' }}
