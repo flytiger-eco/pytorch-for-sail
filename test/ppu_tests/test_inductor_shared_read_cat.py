@@ -1726,6 +1726,14 @@ class SharedReadCatKillSwitchTests(TestCase):
         env.pop("PYTORCH_DISABLE_PPU_SHARED_READ_CAT_OPT", None)
         if value is not None:
             env["PYTORCH_DISABLE_PPU_SHARED_READ_CAT_OPT"] = value
+        # Default the probe source root to the loaded helper's location so the
+        # test is self-contained on a plain installation; an explicitly
+        # supplied overlay checkout still takes precedence.
+        helper_file = os.path.abspath(self.shared_read_cat.__file__)
+        env.setdefault(
+            "PPU_TORCH_SRC",
+            os.path.dirname(os.path.dirname(os.path.dirname(helper_file))),
+        )
         # Reuse the exact source overlay so the probe reads the tested module,
         # not the installed wheel copy.
         probe_code = (
