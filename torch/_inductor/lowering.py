@@ -83,6 +83,7 @@ from .utils import (
     decode_device,
     is_dynamic,
     is_gpu,
+    is_ppu_sm89,
     is_pointwise_use,
     is_view,
     needs_fallback_due_to_atomic_add_limitations,
@@ -930,6 +931,17 @@ def _foreach_map(subgraph, *args, **kwargs):
 
 @register_lowering(prims.convert_element_type, type_promotion_kind=None)
 def _convert_element_type(x: TensorBox, dtype: torch.dtype):
+    src_dtype = x.get_dtype()
+    low_pr_fp = (torch.bfloat16, torch.float16)
+    use_compute_types = not (
+        config.emulate_precision_casts
+        and (src_dtype in low_pr_fp or dtype in low_pr_fp)
+    )
+    if is_ppu_sm89(x.get_device()):
+        from .ppu_shared_read_cat import try_pushdown_terminal_cast
+
+        if (result := try_pushdown_terminal_cast(x, dtype)) is not None:
+            return result
     if dtype.is_complex or x.get_dtype().is_complex:
         if x.get_size():
             # Decompose since aa aten fallback is more friendly for c++ codegen.
@@ -941,12 +953,6 @@ def _convert_element_type(x: TensorBox, dtype: torch.dtype):
             return fallback_handler(
                 prims.convert_element_type.default, add_to_fallback_set=False
             )(x, dtype)
-    src_dtype = x.get_dtype()
-    low_pr_fp = (torch.bfloat16, torch.float16)
-    use_compute_types = not (
-        config.emulate_precision_casts
-        and (src_dtype in low_pr_fp or dtype in low_pr_fp)
-    )
     return to_dtype(x, dtype, copy=True, use_compute_types=use_compute_types)
 
 
@@ -2140,6 +2146,19 @@ def cat(inputs, dim=0):
         horizontal_fuse_cat = all(
             should_lower_cat_input(inp) for inp in inputs
         ) and not any(can_fuse_reduction(t) for t in inputs)
+        if is_ppu_sm89(inputs[0].get_device()):
+            from .ppu_shared_read_cat import try_shared_read_cat
+
+            if (
+                result := try_shared_read_cat(
+                    inputs,
+                    dim,
+                    has_multi_consumers=has_multi_consumers,
+                    horizontal_fuse_cat=horizontal_fuse_cat,
+                    fusable_reduction=fusable_reduction,
+                )
+            ) is not None:
+                return result
         if not has_multi_consumers and (
             fuse_pointwise_use or (horizontal_fuse_cat and not fusable_reduction)
         ):
