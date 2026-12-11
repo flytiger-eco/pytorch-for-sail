@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -23,7 +24,16 @@ if TYPE_CHECKING:
     from .scheduler import BaseSchedulerNode
 
 
+# Set PYTORCH_DISABLE_PPU_SHARED_READ_CAT_OPT=1 before importing torch to restore
+# the pre-optimization cat behavior on PPU SM89.
+_PPU_SHARED_READ_CAT_OPT_DISABLED = (
+    os.environ.get("PYTORCH_DISABLE_PPU_SHARED_READ_CAT_OPT") == "1"
+)
+
+
 def clear_pending_cat(graph: GraphLowering, node: torch.fx.Node) -> None:
+    if _PPU_SHARED_READ_CAT_OPT_DISABLED:
+        return
     # The cast may fall back; never keep a deferred cat record after consumption.
     if getattr(graph, "pending_shared_read_cats", None):
         graph.pending_shared_read_cats.pop(node, None)
@@ -32,6 +42,8 @@ def clear_pending_cat(graph: GraphLowering, node: torch.fx.Node) -> None:
 def is_pending_shared_read_cat(
     graph: GraphLowering, node: torch.fx.Node, result: object
 ) -> bool:
+    if _PPU_SHARED_READ_CAT_OPT_DISABLED:
+        return False
     if len(node.users) != 1:
         return False
     records = getattr(graph, "pending_shared_read_cats", None)
@@ -44,6 +56,8 @@ def is_pending_shared_read_cat(
 def can_fuse_with_reduction(
     node1: BaseSchedulerNode, node2: BaseSchedulerNode
 ) -> bool:
+    if _PPU_SHARED_READ_CAT_OPT_DISABLED:
+        return True
     blocked = getattr(V.graph, "no_fuse_with_reduction", None)
     if (
         blocked
@@ -211,6 +225,8 @@ def try_shared_read_cat(
     horizontal_fuse_cat: bool,
     fusable_reduction: bool,
 ) -> TensorBox | None:
+    if _PPU_SHARED_READ_CAT_OPT_DISABLED:
+        return None
     if has_multi_consumers or not horizontal_fuse_cat or fusable_reduction:
         return None
     if not _cat_inputs_share_read(inputs):
@@ -231,6 +247,8 @@ def try_shared_read_cat(
 
 
 def try_pushdown_terminal_cast(x: TensorBox, dtype: torch.dtype) -> TensorBox | None:
+    if _PPU_SHARED_READ_CAT_OPT_DISABLED:
+        return None
     if not getattr(V.graph, "pending_shared_read_cats", None):
         return None
     pending = V.graph.pending_shared_read_cats.pop(V.current_node, None)

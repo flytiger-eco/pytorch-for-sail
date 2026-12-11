@@ -2,10 +2,13 @@
 import ast
 import builtins
 import inspect
+import os
+import subprocess
+import sys
 import textwrap
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, patch, PropertyMock
 
 import torch
 import torch._inductor.config as config
@@ -1568,9 +1571,144 @@ class SharedReadCatIsolationTests(TestCase):
             self.assertFalse(hasattr(graph, "pending_shared_read_cats"))
 
 
+class SharedReadCatKillSwitchTests(TestCase):
+    compile_cat = SharedReadCatTests.compile_cat
+    assert_same_bits = SharedReadCatTests.assert_same_bits
+
+    def setUp(self):
+        super().setUp()
+        if not HAS_GPU_AND_TRITON or not is_ppu_sm89(torch.device(DEVICE)):
+            self.skipTest("Shared-read cat optimization requires PPU SM89")
+        from torch._inductor import ppu_shared_read_cat
+
+        self.shared_read_cat = ppu_shared_read_cat
+
+    def test_kill_switch_flag_definition(self):
+        source = inspect.getsource(self.shared_read_cat)
+        tree = ast.parse(source)
+        assignment = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name)
+                and target.id == "_PPU_SHARED_READ_CAT_OPT_DISABLED"
+                for target in node.targets
+            )
+        )
+        expected = ast.parse(
+            'os.environ.get("PYTORCH_DISABLE_PPU_SHARED_READ_CAT_OPT") == "1"',
+            mode="eval",
+        ).body
+        self.assertEqual(ast.dump(assignment.value), ast.dump(expected))
+
+    @parametrize("disabled", [False, True])
+    def test_kill_switch_entry_guards(self, device, disabled):
+        graph = SimpleNamespace()
+        node = SimpleNamespace(users={})
+        with (
+            patch.object(
+                self.shared_read_cat, "_PPU_SHARED_READ_CAT_OPT_DISABLED", disabled
+            ),
+            patch.object(
+                type(self.shared_read_cat.V),
+                "graph",
+                new_callable=PropertyMock,
+                return_value=graph,
+            ),
+        ):
+            self.assertIsNone(
+                self.shared_read_cat.try_shared_read_cat(
+                    [],
+                    0,
+                    has_multi_consumers=False,
+                    horizontal_fuse_cat=True,
+                    fusable_reduction=False,
+                )
+            )
+            self.assertIs(
+                self.shared_read_cat.try_pushdown_terminal_cast(None, torch.float16),
+                None,
+            )
+            self.assertEqual(
+                self.shared_read_cat.is_pending_shared_read_cat(graph, node, object()),
+                False,
+            )
+            self.assertIs(
+                self.shared_read_cat.can_fuse_with_reduction(None, None), True
+            )
+            self.shared_read_cat.clear_pending_cat(graph, node)
+        self.assertFalse(hasattr(graph, "pending_shared_read_cats"))
+        self.assertFalse(hasattr(graph, "no_fuse_with_reduction"))
+
+    @requires_gpu_and_triton
+    @parametrize("width", [1024, 1025])
+    @parametrize("target", [torch.float16, torch.bfloat16, torch.float64])
+    def test_kill_switch_disabled_compile(self, device, width, target):
+        def fn(x):
+            return torch.cat((x + 1, x * 2), -1).to(target)
+
+        args = (T(17, width, device=device),)
+        with config.patch(comprehensive_padding=True):
+            with patch.object(
+                self.shared_read_cat, "_PPU_SHARED_READ_CAT_OPT_DISABLED", True
+            ):
+                actual, code, kernels = self.compile_cat(fn, args)
+            with patch.object(
+                self.shared_read_cat, "_cat_inputs_share_read", return_value=False
+            ):
+                expected, reference_code, reference_kernels = self.compile_cat(fn, args)
+        self.assert_same_bits(actual, expected)
+        self.assert_same_bits(actual, fn(*args))
+        self.assertEqual(kernels, 1)
+        self.assertEqual(reference_kernels, 1)
+        self.assertEqual(code.count("tl.store("), 1)
+        self.assertEqual(reference_code.count("tl.store("), 1)
+        self.assertEqual(code.count("empty_strided_cuda("), 1)
+        self.assertEqual(
+            code.splitlines()[1:], reference_code.splitlines()[1:]
+        )
+
+    @parametrize("value", [None, "1", "0", "true"])
+    def test_kill_switch_env_probe(self, device, value):
+        env = os.environ.copy()
+        env.pop("PYTORCH_DISABLE_PPU_SHARED_READ_CAT_OPT", None)
+        if value is not None:
+            env["PYTORCH_DISABLE_PPU_SHARED_READ_CAT_OPT"] = value
+        # Reuse the exact source overlay so the probe reads the tested module,
+        # not the installed wheel copy.
+        probe_code = (
+            "import importlib.abc, importlib.util, os, sys\n"
+            "from pathlib import Path\n"
+            "src = Path(os.environ['PPU_TORCH_SRC'])\n"
+            "modules = {'torch._inductor.' + name for name in "
+            "('graph', 'lowering', 'scheduler', 'utils', 'ppu_shared_read_cat')}\n"
+            "class Finder(importlib.abc.MetaPathFinder):\n"
+            "    def find_spec(self, fullname, path=None, target=None):\n"
+            "        if fullname in modules:\n"
+            "            source = src / (fullname.replace('.', '/') + '.py')\n"
+            "            if source.is_file():\n"
+            "                return importlib.util.spec_from_file_location(fullname, source)\n"
+            "        return None\n"
+            "sys.meta_path.insert(0, Finder())\n"
+            "from torch._inductor import ppu_shared_read_cat as m\n"
+            "print(m._PPU_SHARED_READ_CAT_OPT_DISABLED)\n"
+        )
+        probe = subprocess.run(
+            [sys.executable, "-I", "-c", probe_code],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertEqual(probe.stdout.strip(), str(value == "1"))
+
+
 instantiate_parametrized_tests(SharedReadCatAdmissionTests)
 instantiate_device_type_tests(SharedReadCatTilingTests, globals(), only_for=GPU_TYPE)
 instantiate_device_type_tests(SharedReadCatIsolationTests, globals(), only_for=GPU_TYPE)
+instantiate_device_type_tests(SharedReadCatKillSwitchTests, globals(), only_for=GPU_TYPE)
 
 
 if __name__ == "__main__":
