@@ -356,6 +356,57 @@ class SharedReadCatTests(TestCase):
                 self.assertEqual(old_code.count("tl.store("), 1)
 
     @requires_gpu_and_triton
+    def test_realized_shared_producer_preserves_rounding(self):
+        # A shared producer with enough fan-in and multiple users is materialized
+        # by the baseline realize-on-reuse heuristic, introducing a BF16 rounding
+        # boundary. The optimization must not fuse across it and recompute the
+        # value in FP32, which would drop that rounding (PR130 counterexample).
+        def fn(x0, x1, x2, x3, x4):
+            s = x0 * 1.125 + x1 + x2 + x3 + x4
+            return torch.cat((s + 1, s - 1)).float()
+
+        for shape in ((1024,), (17, 1024)):
+            with self.subTest(shape=shape):
+                x0 = torch.full(shape, 1.0078125, dtype=torch.bfloat16, device=DEVICE)
+                zeros = [
+                    torch.zeros(shape, dtype=torch.bfloat16, device=DEVICE)
+                    for _ in range(4)
+                ]
+                args = (x0, *zeros)
+                result, code, kernels = self.compile_cat(fn, args)
+                reference, old_code, old_kernels = self.compile_cat(
+                    fn, args, force_pointwise=True
+                )
+                self.assert_same_bits(result, reference)
+                self.assertEqual(kernels, old_kernels)
+
+    @requires_gpu_and_triton
+    def test_loop_ordering_disabled_no_extra_kernel(self):
+        # With loop_ordering_after_fusion disabled, branches whose reads differ in
+        # multiplicity can pick divergent loop orders. The optimization must not
+        # split the cat into more kernels than the plain pointwise cat (PR192
+        # counterexample).
+        def fn(x, y, z, u, v):
+            a = x + y.transpose(1, 2)
+            b = x + z.transpose(1, 2) + u.transpose(1, 2) + v.transpose(1, 2)
+            return torch.cat((a, b), 0)
+
+        args = (
+            T(32, 64, 128),
+            T(32, 128, 64),
+            T(32, 128, 64),
+            T(32, 128, 64),
+            T(32, 128, 64),
+        )
+        with config.patch(loop_ordering_after_fusion=False):
+            result, code, kernels = self.compile_cat(fn, args)
+            reference, old_code, old_kernels = self.compile_cat(
+                fn, args, force_pointwise=True
+            )
+        self.assert_same_bits(result, reference)
+        self.assertEqual(kernels, old_kernels)
+
+    @requires_gpu_and_triton
     def test_fallbacks(self):
         x, y, b = T(17, 33), T(17, 33), T(33)
 
