@@ -101,6 +101,7 @@ from .utils import (
     is_gpu,
     is_multi_outputs_template,
     is_output_of_multi_outputs_template,
+    is_ppu_sm89,
     is_wait,
     sympy_product,
     sympy_subs,
@@ -7374,6 +7375,13 @@ class Scheduler:
     ) -> bool:
         if node1 is node2:
             return False
+
+        if is_ppu_sm89(node1.get_device()):
+            from .ppu_shared_read_cat import can_fuse_with_reduction
+
+            if not can_fuse_with_reduction(node1, node2):
+                return False
+
         if index_equivalent_dep_names is not None:
             index_equivalent_dep_names = OrderedSet(
                 self.mutation_renames.get(name, name)
