@@ -106,6 +106,7 @@ from .utils import (
     get_donated_idxs,
     get_sympy_Expr_dtype,
     GraphPartitionMap,
+    is_ppu_sm89,
     is_same_tensor,
     maybe_get_suppress_shape_guards_ctx,
     normalize_name,
@@ -1731,6 +1732,13 @@ class GraphLowering(torch.fx.Interpreter):
                 debug("")
                 result = super().run_node(n)
 
+            if is_ppu_sm89(
+                result.get_device() if isinstance(result, TensorBox) else None
+            ):
+                from .ppu_shared_read_cat import clear_pending_cat
+
+                clear_pending_cat(self, n)
+
             # require the same stride order for dense outputs,
             # 1. user-land view() will not throw because inductor
             # output different strides than eager
@@ -1894,8 +1902,23 @@ class GraphLowering(torch.fx.Interpreter):
                 # TODO(jansel): introduce a store vs inline choice
                 result.mark_reuse(len(n.users))
 
-            # Realize if the IRNode already has accumulated lots of reads
-            if isinstance(result, TensorBox) and result.has_exceeded_max_reads():
+            pending_shared_read_cat = False
+            if is_ppu_sm89(
+                result.get_device() if isinstance(result, TensorBox) else None
+            ):
+                from .ppu_shared_read_cat import is_pending_shared_read_cat
+
+                pending_shared_read_cat = is_pending_shared_read_cat(self, n, result)
+
+            # Materialize when an IRNode accumulates too many reads.
+            # A pending shared-read cat is only a short-lived placeholder whose producers
+            # will be consumed by the terminal cast, so heuristic-only materialization must
+            # not apply; the forced materialization above still takes effect.
+            if (
+                not pending_shared_read_cat
+                and isinstance(result, TensorBox)
+                and result.has_exceeded_max_reads()
+            ):
                 # Prevent excessive accumulation in a computed buffer, when
                 # there are multiple branches each with small number of memory
                 # reads, but they converge to a user.
@@ -1903,7 +1926,11 @@ class GraphLowering(torch.fx.Interpreter):
 
             # Realize if a Pointwise has too much stuff to be inlined.
             # As this may cause RecursionError during Inductor's evaluation.
-            if isinstance(result, TensorBox) and isinstance(result.data, StorageBox):
+            if (
+                not pending_shared_read_cat
+                and isinstance(result, TensorBox)
+                and isinstance(result.data, StorageBox)
+            ):
                 curr = result.data.data
                 if isinstance(curr, Pointwise):
                     # Use inner fn as a rough proxy. Good enough.
