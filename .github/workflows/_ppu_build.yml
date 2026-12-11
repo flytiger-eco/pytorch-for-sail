@@ -16,7 +16,7 @@ on:
       docker-image:
         description: PPU build image
         type: string
-        default: pkg.flytiger-eco.com/docker_release/ppu:sdk2.2.1-cuda13.0-ubuntu24-py312-20261103
+        default: pkg.flytiger-eco.com/docker_release/ppu:sdk2.2.2-cuda13.0-ubuntu24-py312-20261210
       nccl-url:
         description: NCCL package URL; replaces any bundled PCCL
         type: string

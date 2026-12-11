@@ -34,7 +34,7 @@ permissions:
   actions: read
 
 env:
-  IMAGE: pkg.flytiger-eco.com/docker_release/ppu:sdk2.2.1-cuda13.0-ubuntu24-py312-20261103
+  IMAGE: pkg.flytiger-eco.com/docker_release/ppu:sdk2.2.2-cuda13.0-ubuntu24-py312-20261210
   NAMESPACE: ppu-sched
   SOURCE_DIR: /workspace/source
   NODE_SELECTOR: "board-type=OAM-810E"
