@@ -1,0 +1,63 @@
+name: ppu-refresh-cache
+
+on:
+  workflow_dispatch:
+    inputs:
+      target-branch:
+        description: |
+          Branch override; defaults to the selected workflow branch.
+          Match the selected branch to keep cache keys and scope aligned.
+        type: string
+        default: ""
+      ccache-maxsize:
+        description: ccache limit; boards × branches × size must fit within 10GiB
+        type: string
+        default: "4G"
+      ignore-ccache:
+        description: Skip cache restore and rebuild a clean baseline
+        type: boolean
+        default: false
+      upload-wheel:
+        description: Also upload the wheel; disabled by default
+        type: boolean
+        default: false
+  push:
+    branches:
+      - 'v2.14.1'
+      - 'feature/v2.14.1-dev'
+    paths:
+      - '.github/workflows/ppu_refresh_cache.yml'
+      - '.github/workflows/_ppu_build.yml'
+      - '.ci/ppu/**'
+      - 'patches/**'
+      - 'scripts/**'
+      - 'docker/**'
+  schedule:
+    - cron: "0 10 * * 5"
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    name: refresh ccache (${{ matrix.board }})
+    strategy:
+      fail-fast: false
+      matrix:
+        board: ["810", "890"]
+    uses: ./.github/workflows/_ppu_build.yml
+    with:
+      board: ${{ matrix.board }}
+      source-ref: ${{ inputs.target-branch || '' }}
+      cache-branch: ${{ inputs.target-branch || '' }}
+      ccache-maxsize: ${{ inputs.ccache-maxsize || '4G' }}
+      ignore-ccache: ${{ inputs.ignore-ccache || false }}
+      upload-wheel: ${{ inputs.upload-wheel || false }}
+      save-ccache: true
+      prune-old-ccache: true
+      timeout-minutes: 400

@@ -1,0 +1,626 @@
+name: ppu-build (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      board:
+        description: |
+          Board and default architecture (810=8.0a; 890=8.9; mixed=8.0a;8.9).
+          Appended to build-environment for cache and artifact names.
+        type: string
+        required: true
+      build-environment:
+        description: Environment prefix; cache and artifact names use <prefix>-<board>
+        type: string
+        default: ppu-cuda-compat-linux-ubuntu24.04-py3.12
+      docker-image:
+        description: PPU build image
+        type: string
+        default: pkg.flytiger-eco.com/docker_release/ppu:sdk2.2.2-cuda13.0-ubuntu24-py312-20261210
+      nccl-url:
+        description: NCCL package URL; replaces any bundled PCCL
+        type: string
+        default: https://pkg.flytiger-eco.com/artifactory/generic-local/NCCL/v2.2.3/nccl-2.27.3-v13_ubuntu2404_sdk-v2.2.3.tar.gz
+      cuda-arch-list:
+        description: CUDA architectures; empty uses board defaults; 8.0a;8.9 builds both
+        type: string
+        default: ""
+      source-ref:
+        description: Compat ref; defaults to PR head or current ref; upstream uses v2.14.1
+        type: string
+        default: ""
+      cache-branch:
+        description: |
+          Cache branch; defaults to PR base or current ref.
+          Override only when refreshing another branch; match source-ref and PR base.
+        type: string
+        default: ""
+      runner:
+        description: Runner label; requires at least 8 vCPUs and 32GB RAM
+        type: string
+        default: x86-ubuntu2404-64-256
+      max-jobs:
+        description: Compile jobs; default 128, memory-capped; 0 selects by CPU count
+        type: string
+        default: "64"
+      link-jobs:
+        description: Concurrent links (Ninja job pool)
+        type: string
+        default: "2"
+      mem-per-job-gb:
+        description: Memory per compile job (GB)
+        type: string
+        default: "4"
+      ccache-maxsize:
+        description: ccache size limit; shared repository quota is 10GiB
+        type: string
+        default: "4G"
+      save-ccache:
+        description: Save ccache after success; enable only for cache refresh
+        type: boolean
+        default: false
+      prune-old-ccache:
+        description: Prune old entries with the same prefix before saving
+        type: boolean
+        default: false
+      ignore-ccache:
+        description: Skip cache restore and rebuild a clean baseline
+        type: boolean
+        default: false
+      upload-wheel:
+        description: Upload wheel artifact
+        type: boolean
+        default: true
+      force-rebuild:
+        description: Ignore the dist/ build stamp and rebuild
+        type: boolean
+        default: false
+      timeout-minutes:
+        description: Job timeout in minutes; cold builds take about 4-5h
+        type: number
+        default: 350
+    outputs:
+      wheel-name:
+        description: Built wheel filename
+        value: ${{ jobs.build.outputs.wheel-name }}
+      artifact-name:
+        description: Wheel artifact name; available even when upload is disabled
+        value: ${{ jobs.build.outputs.artifact-name }}
+      ccache-key:
+        description: Cache key for this run
+        value: ${{ jobs.build.outputs.ccache-key }}
+      ccache-hit-rate:
+        description: Hits line from ccache -s
+        value: ${{ jobs.build.outputs.ccache-hit-rate }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: build (${{ inputs.build-environment }}-${{ inputs.board }})
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    outputs:
+      wheel-name: ${{ steps.collect.outputs.wheel-name }}
+      artifact-name: ${{ steps.collect.outputs.artifact-name }}
+      ccache-key: ${{ steps.cache-meta.outputs.key }}
+      ccache-hit-rate: ${{ steps.ccache-stats.outputs.hit-rate }}
+    env:
+      BUILD_ENVIRONMENT: ${{ inputs.build-environment }}-${{ inputs.board }}
+      DOCKER_IMAGE: ${{ inputs.docker-image }}
+      NCCL_URL: ${{ inputs.nccl-url }}
+      TORCH_CUDA_ARCH_LIST: ${{ inputs.cuda-arch-list || (inputs.board == '810' && '8.0a' || inputs.board == '890' && '8.9' || '8.0a;8.9') }}
+      MAX_JOBS: ${{ inputs.max-jobs }}
+      PPU_MEM_PER_JOB_GB: ${{ inputs.mem-per-job-gb }}
+      PPU_LINK_JOBS: ${{ inputs.link-jobs }}
+      CCACHE_MAXSIZE: ${{ inputs.ccache-maxsize }}
+      FORCE_REBUILD: ${{ inputs.force-rebuild && '1' || '0' }}
+      SDK_INSTALL_DIR: /usr/local
+      PIP_INDEX_URL: ""
+      BUILD_ADDITIONAL_PACKAGES: ""
+      REPO_DIR_IN_CONTAINER: /pytorch
+
+    steps:
+      - name: Validate board
+        env:
+          BOARD: ${{ inputs.board }}
+        run: |
+          # Reject invalid boards before building.
+          case "${BOARD}" in
+            810|890|mixed) echo "[board] board=${BOARD} arch=${TORCH_CUDA_ARCH_LIST} env=${BUILD_ENVIRONMENT}" ;;
+            *) echo "::error::Invalid board '${BOARD}'; expected 810, 890 or mixed"; exit 1 ;;
+          esac
+
+      - name: Show runner spec
+        run: |
+          # Expected runner: 8 vCPUs, 32GB RAM, 300GB+ disk.
+          echo "[spec] runner-name=${RUNNER_NAME} os=${RUNNER_OS} arch=${RUNNER_ARCH}"
+          echo "[spec] nproc=$(nproc) mem=$(free -g | awk '/^Mem:/{print $2}')GB"
+          echo "[spec] event=${GITHUB_EVENT_NAME} ref=${GITHUB_REF}"
+          df -h / /mnt 2>/dev/null || df -h /
+
+      - name: Checkout compat repo
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source-ref || github.event.pull_request.head.sha || github.sha }}
+          submodules: false
+          fetch-depth: 1
+
+      - name: Wait before retry (checkout 1)
+        if: steps.checkout.outcome == 'failure'
+        run: sleep 15
+
+      - name: Checkout compat repo (retry 1)
+        id: checkout-retry-1
+        if: steps.checkout.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source-ref || github.event.pull_request.head.sha || github.sha }}
+          submodules: false
+          fetch-depth: 1
+
+      - name: Wait before retry (checkout 2)
+        if: steps.checkout.outcome == 'failure' && steps.checkout-retry-1.outcome == 'failure'
+        run: sleep 15
+
+      - name: Checkout compat repo (retry 2)
+        if: steps.checkout.outcome == 'failure' && steps.checkout-retry-1.outcome == 'failure'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source-ref || github.event.pull_request.head.sha || github.sha }}
+          submodules: false
+          fetch-depth: 1
+
+      - name: Record source baseline commit
+        id: source-commit
+        run: |
+          # Match artifact and stamp keys to checked-out HEAD.
+          COMMIT=$(git rev-parse --short=7 HEAD)
+          echo "commit=${COMMIT}" >> "$GITHUB_OUTPUT"
+          echo "[source] baseline commit=${COMMIT}"
+
+      - name: Resolve ccache key
+        id: cache-meta
+        env:
+          CACHE_BRANCH: ${{ inputs.cache-branch || github.event.pull_request.base.ref || github.ref_name }}
+        run: |
+          # Sanitize branch names for cache keys.
+          # Isolate each branch baseline.
+          branch_slug=$(printf '%s' "${CACHE_BRANCH}" | tr -c '[:alnum:]._-' '-')
+          # Isolate image, architecture, and NCCL versions.
+          # Exclude script hashes to retain caches after log edits.
+          fingerprint=$(
+            printf '%s\n%s\n%s\n' "${DOCKER_IMAGE}" "${TORCH_CUDA_ARCH_LIST}" "${NCCL_URL}" | sha256sum | cut -c1-12
+          )
+          prefix="ppu-ccache-${BUILD_ENVIRONMENT}-${branch_slug}-${fingerprint}-"
+          echo "restore-prefix=${prefix}" >> "$GITHUB_OUTPUT"
+          # Immutable caches need a unique run key.
+          echo "key=${prefix}${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+          echo "branch-slug=${branch_slug}" >> "$GITHUB_OUTPUT"
+          echo "[cache] branch=${CACHE_BRANCH} prefix=${prefix}"
+
+      - name: Free disk space
+        run: |
+          # Skip cleanup when at least 150GB is free.
+          # Clean only when disk space is low.
+          avail_gb=$(df -Pk / | awk 'NR==2 {print int($4 / 1024 / 1024)}')
+          echo "[disk] Root free space: ${avail_gb}GB"
+          if [[ "${avail_gb}" -ge 150 ]]; then
+            echo "[disk] Enough space; skipping cleanup"
+            exit 0
+          fi
+
+          echo "[disk] Cleaning preinstalled packages"
+          SUDO=""
+          if command -v sudo >/dev/null 2>&1; then
+            SUDO="sudo"
+          fi
+          # Container builds do not need these runner packages.
+          $SUDO rm -rf /usr/local/lib/android \
+                      /usr/share/dotnet \
+                      /opt/ghc \
+                      /usr/local/.ghcup \
+                      /usr/local/share/powershell \
+                      /usr/share/swift \
+                      /usr/share/miniconda \
+                      /usr/local/lib/node_modules \
+                      /usr/local/share/chromium \
+                      /usr/local/share/boost \
+                      /usr/lib/google-cloud-sdk \
+                      /usr/lib/jvm \
+                      /opt/hostedtoolcache || true
+          $SUDO apt-get clean || true
+          $SUDO docker image prune --all --force >/dev/null 2>&1 || true
+          echo "=== After cleanup ==="
+          df -h /
+          avail_gb=$(df -Pk / | awk 'NR==2 {print int($4 / 1024 / 1024)}')
+          if [[ "${avail_gb}" -lt 40 ]]; then
+            echo "[disk] Warning: only ${avail_gb}GB free; build may fill the disk" >&2
+          fi
+
+      - name: Restore ccache
+        id: ccache
+        if: ${{ !inputs.ignore-ccache }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ppu-ccache
+          key: ${{ steps.cache-meta.outputs.key }}
+          restore-keys: ${{ steps.cache-meta.outputs.restore-prefix }}
+
+      - name: Report ccache state
+        env:
+          MATCHED_KEY: ${{ steps.ccache.outputs.cache-matched-key }}
+          IGNORED: ${{ inputs.ignore-ccache }}
+        run: |
+          if [[ "${IGNORED}" == "true" ]]; then
+            echo "[cache] Restore disabled; cold build"
+          elif [[ -z "${MATCHED_KEY}" ]]; then
+            # Seed shared caches through the refresh workflow.
+            echo "[cache] No cache hit; cold build"
+            echo "[cache] Seed the branch cache with ppu_refresh_cache.yml"
+            echo "[cache]       Triggered by build/script pushes or manually"
+          else
+            echo "[cache] Hit: ${MATCHED_KEY}"
+            du -sh "${RUNNER_TEMP}/ppu-ccache" || true
+          fi
+
+      - name: Add swap
+        continue-on-error: true
+        run: |
+          if [[ -n "$(swapon --show --noheadings 2>/dev/null)" ]]; then
+            echo "[swap] Swap exists; skipping setup"
+            swapon --show
+            exit 0
+          fi
+
+          # Prefer /mnt; fall back to the root disk.
+          swap_file=/mnt/ppu-swapfile
+          if [[ ! -d /mnt ]]; then
+            swap_file=/ppu-swapfile
+          fi
+          sudo fallocate -l 16G "${swap_file}" \
+            || sudo dd if=/dev/zero of="${swap_file}" bs=1M count=16384 status=none
+          sudo chmod 600 "${swap_file}"
+          sudo mkswap "${swap_file}" >/dev/null
+          sudo swapon "${swap_file}"
+          # Avoid swap unless RAM is under pressure.
+          sudo sysctl -w vm.swappiness=10 >/dev/null
+          free -h
+
+      - name: Pull docker image
+        run: |
+          # Retry transient registry failures up to three times.
+          for attempt in 1 2 3; do
+            if docker pull "${DOCKER_IMAGE}"; then
+              exit 0
+            fi
+            echo "[pull] Attempt ${attempt} failed; retrying in 60s" >&2
+            sleep 60
+          done
+          echo "[pull] Failed to pull ${DOCKER_IMAGE}; check:" >&2
+          echo "[pull]   1) Missing or removed image tag" >&2
+          echo "[pull]   2) Registry IP allowlist blocks GitHub runners" >&2
+          exit 1
+
+      - name: Start build container
+        id: container
+        env:
+          SOURCE_COMMIT: ${{ steps.source-commit.outputs.commit }}
+        run: |
+          # Create cache directories as the runner, not root.
+          # Docker mounts otherwise create root-owned paths.
+          mkdir -p "${RUNNER_TEMP}/ppu-ccache"
+
+          # Override ENTRYPOINT to keep the container alive.
+          # Cap orphaned container lifetime at 12h.
+          container_name=$(docker run \
+            --detach \
+            --tty \
+            --entrypoint /bin/bash \
+            -e REPO_DIR="${REPO_DIR_IN_CONTAINER}" \
+            -e BUILD_ENVIRONMENT \
+            -e TORCH_CUDA_ARCH_LIST \
+            -e MAX_JOBS \
+            -e SDK_INSTALL_DIR \
+            -e NCCL_URL \
+            -e PIP_INDEX_URL \
+            -e BUILD_ADDITIONAL_PACKAGES \
+            -e FORCE_REBUILD \
+            -e PPU_MEM_PER_JOB_GB \
+            -e PPU_LINK_JOBS \
+            -e CCACHE_DIR=/root/.cache/ccache \
+            -e CCACHE_MAXSIZE \
+            --security-opt seccomp=unconfined \
+            --cap-add=SYS_PTRACE \
+            -v "${GITHUB_WORKSPACE}:${REPO_DIR_IN_CONTAINER}" \
+            -v "${RUNNER_TEMP}/ppu-ccache:/root/.cache/ccache" \
+            -w "${REPO_DIR_IN_CONTAINER}" \
+            "${DOCKER_IMAGE}" \
+            -c 'sleep 12h'
+          )
+          echo "container-name=${container_name}" >> "$GITHUB_OUTPUT"
+
+          # Allow mounted sources with different owners.
+          # Include submodule repositories.
+          docker exec -t "${container_name}" bash -c \
+            "git config --global --add safe.directory ${REPO_DIR_IN_CONTAINER} \
+             && git config --global --add safe.directory '*'"
+
+          # Pass the compat commit to build_wheel.sh.
+          docker exec -t "${container_name}" bash -c \
+            "echo '${SOURCE_COMMIT}' > /tmp/ppu_source_commit"
+
+      - name: Check PPU SDK in image
+        env:
+          CONTAINER_NAME: ${{ steps.container.outputs.container-name }}
+        run: |
+          # Install a missing SDK and verify nvcc.
+          # Fail early on SDK issues.
+          docker exec -t "${CONTAINER_NAME}" bash .ci/ppu/sdk_env.sh
+
+      # build_wheel.sh installs and checks NCCL_URL.
+      # Skip nccl_env.sh to avoid reusing bundled PCCL.
+      - name: Setup ccache in container
+        env:
+          CONTAINER_NAME: ${{ steps.container.outputs.container-name }}
+        run: |
+          # Install ccache and store config in the cache directory.
+          # build_wheel.sh reuses this setup.
+          docker exec -t "${CONTAINER_NAME}" bash .ci/ppu/ccache_env.sh
+
+          # Reset stats, not cached entries.
+          # Short flags support ccache 3.x and 4.x.
+          docker exec -t "${CONTAINER_NAME}" ccache -z \
+            || echo "[ccache] Stats reset failed; continuing build" >&2
+
+      - name: Build PPU torch wheel
+        id: build
+        env:
+          CONTAINER_NAME: ${{ steps.container.outputs.container-name }}
+        run: |
+          # Sample host memory for OOM diagnostics.
+          mem_log="${RUNNER_TEMP}/mem-samples.log"
+          ( while true; do
+              printf '%s %s\n' "$(date -u +%H:%M:%S)" \
+                "$(free -m | awk '/^Mem:/{printf "used=%sMB avail=%sMB ", $3, $7} /^Swap:/{printf "swap=%sMB", $3}')" \
+                >> "${mem_log}"
+              sleep 30
+            done ) &
+          sampler_pid=$!
+          # shellcheck disable=SC2064  # Capture PID now.
+          trap "kill ${sampler_pid} 2>/dev/null || true" EXIT
+
+          # Run build_wheel.sh with Bash.
+          # Capture exit 137 for OOM guidance.
+          set +e
+          docker exec -t "${CONTAINER_NAME}" bash .ci/ppu/build_wheel.sh
+          rc=$?
+          set -e
+
+          if [[ "${rc}" -ne 0 ]]; then
+            if [[ "${rc}" -eq 137 ]]; then
+              echo "::error::Build killed (exit 137); likely host OOM"
+              echo "[oom] MAX_JOBS=${MAX_JOBS} PPU_LINK_JOBS=${PPU_LINK_JOBS}; lower both if OOM persists" >&2
+              echo "[oom] Recent memory samples:" >&2
+              tail -10 "${mem_log}" 2>/dev/null || echo "[oom] No samples" >&2
+            fi
+            exit "${rc}"
+          fi
+
+          # Stamp reuse may omit the /tmp duration file.
+          # Avoid TTY carriage returns in GITHUB_OUTPUT.
+          if docker exec "${CONTAINER_NAME}" test -f /tmp/ppu_build_duration_sec; then
+            duration=$(docker exec "${CONTAINER_NAME}" cat /tmp/ppu_build_duration_sec | tr -d '\r\n')
+            echo "build-time-sec=${duration}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Dump OOM diagnostics
+        if: failure()
+        continue-on-error: true
+        run: |
+          echo "=== dmesg OOM records ==="
+          sudo dmesg -T 2>/dev/null \
+            | grep -iE "out of memory|killed process|oom-kill" \
+            | tail -30 \
+            || echo "(dmesg unavailable or no OOM records)"
+          echo "=== Memory / swap ==="
+          free -h
+          echo "=== Disk ==="
+          df -h /
+          echo "=== Memory samples (30s)==="
+          tail -40 "${RUNNER_TEMP}/mem-samples.log" 2>/dev/null || echo "(no samples)"
+
+      - name: Report ccache stats
+        id: ccache-stats
+        if: always() && steps.container.outputs.container-name != ''
+        env:
+          CONTAINER_NAME: ${{ steps.container.outputs.container-name }}
+        run: |
+          # Trim ccache to max_size before upload.
+          docker exec "${CONTAINER_NAME}" ccache -c >/dev/null 2>&1 || true
+
+          # Avoid TTY carriage returns in outputs and summaries.
+          stats=$(docker exec "${CONTAINER_NAME}" ccache -s 2>/dev/null || true)
+          if [[ -z "${stats}" ]]; then
+            echo "[ccache] No stats; ccache disabled"
+            exit 0
+          fi
+          echo "${stats}"
+
+          # Use the full ccache 4.x Hits line.
+          hit_line=$(printf '%s\n' "${stats}" | grep -m1 -i '^ *Hits:' | tr -s ' ' | sed 's/^ //' || true)
+          echo "hit-rate=${hit_line}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "<details><summary>ccache stats</summary>"
+            echo ""
+            echo '```'
+            printf '%s\n' "${stats}"
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Collect wheel
+        id: collect
+        env:
+          SOURCE_COMMIT: ${{ steps.source-commit.outputs.commit }}
+          BUILD_TIME_SEC: ${{ steps.build.outputs.build-time-sec }}
+          MATCHED_KEY: ${{ steps.ccache.outputs.cache-matched-key }}
+          CCACHE_HIT_RATE: ${{ steps.ccache-stats.outputs.hit-rate }}
+          CACHE_BRANCH: ${{ inputs.cache-branch || github.event.pull_request.base.ref || github.ref_name }}
+          SAVE_CCACHE: ${{ inputs.save-ccache }}
+        run: |
+          # Make root-owned artifacts readable by the runner.
+          # Fix ownership before globbing.
+          SUDO=""
+          if command -v sudo >/dev/null 2>&1; then
+            SUDO="sudo"
+          fi
+          $SUDO chown -R "$(id -u):$(id -g)" dist 2>/dev/null || true
+
+          shopt -s nullglob
+          whls=(dist/torch-*.whl)
+          if [[ ${#whls[@]} -eq 0 ]]; then
+            echo "[collect] Error: no torch wheel in dist/" >&2
+            ls -la dist 2>/dev/null || echo "[collect] dist/ missing" >&2
+            exit 1
+          fi
+
+          for metadata in ppu-test-source.tar.gz ppu-test-source.sha256 ppu-source-commit; do
+            test -f "dist/${metadata}"
+          done
+          (cd dist && sha256sum -c ppu-test-source.sha256)
+          upstream_commit=$(cat dist/ppu-source-commit)
+          wheel_name=$(basename "${whls[0]}")
+          # Sanitize artifact names.
+          env_slug=$(printf '%s' "${BUILD_ENVIRONMENT}" | tr -c '[:alnum:]._-' '-')
+          echo "wheel-name=${wheel_name}" >> "$GITHUB_OUTPUT"
+          echo "artifact-name=ppu-wheel-${env_slug}-${SOURCE_COMMIT}-${upstream_commit:0:7}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### PPU build artifacts"
+            echo ""
+            echo "- Image: \`${DOCKER_IMAGE}\`"
+            echo "- Architectures: \`${TORCH_CUDA_ARCH_LIST}\`"
+            echo "- Compat commit: \`${SOURCE_COMMIT}\`"
+            echo "- Upstream commit: \`${upstream_commit}\`"
+            echo "- Cache branch: \`${CACHE_BRANCH}\`(save: \`${SAVE_CCACHE}\`)"
+            echo "- Cache: \`${MATCHED_KEY:-miss (cold build)}\`"
+            echo "- Cache hits: \`${CCACHE_HIT_RATE:-no stats}\`"
+            echo "- whl: \`${wheel_name}\` ($(du -h "${whls[0]}" | cut -f1))"
+            echo "- Build seconds: \`${BUILD_TIME_SEC:-stamp reused}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload wheel artifact
+        if: ${{ inputs.upload-wheel }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.collect.outputs.artifact-name }}
+          path: |
+            dist/torch-*.whl
+            dist/ppu-test-source.tar.gz
+            dist/ppu-test-source.sha256
+            dist/ppu-source-commit
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+      - name: Prepare ccache for upload
+        if: ${{ success() && inputs.save-ccache }}
+        run: |
+          # Make root-owned caches readable for upload.
+          SUDO=""
+          if command -v sudo >/dev/null 2>&1; then
+            SUDO="sudo"
+          fi
+          $SUDO chown -R "$(id -u):$(id -g)" "${RUNNER_TEMP}/ppu-ccache" 2>/dev/null || true
+          echo "[cache] Upload size: $(du -sh "${RUNNER_TEMP}/ppu-ccache" | cut -f1)"
+
+      - name: Prune old ccache entries
+        if: ${{ success() && inputs.save-ccache && inputs.prune-old-ccache }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: ${{ steps.cache-meta.outputs.restore-prefix }}
+        run: |
+          # Prune only matching branch/environment fingerprints.
+          ids=$(gh cache list --repo "${GITHUB_REPOSITORY}" --key "${PREFIX}" \
+                  --limit 100 --json id --jq '.[].id' 2>/dev/null || true)
+          if [[ -z "${ids}" ]]; then
+            echo "[cache] No old entries; listing requires actions:read"
+            exit 0
+          fi
+          for id in ${ids}; do
+            echo "[cache] Pruning entry id=${id}"
+            gh cache delete "${id}" --repo "${GITHUB_REPOSITORY}" || true
+          done
+
+      - name: Save ccache
+        if: ${{ success() && inputs.save-ccache }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ppu-ccache
+          key: ${{ steps.cache-meta.outputs.key }}
+
+      - name: Skip ccache save
+        if: ${{ success() && !inputs.save-ccache }}
+        env:
+          CACHE_BRANCH: ${{ inputs.cache-branch || github.event.pull_request.base.ref || github.ref_name }}
+        run: |
+          echo "[cache] Read-only cache; save disabled"
+          echo "[cache] PR caches use refs/pull/<N>/merge scope; other PRs cannot read them"
+          echo "[cache]       Saving them wastes the shared 10GiB quota"
+          echo "[cache]       and may evict shared baselines"
+          echo "[cache] ppu_refresh_cache.yml owns the shared baseline for ${CACHE_BRANCH}"
+          echo "[cache]       Triggered by build/script pushes or manually"
+
+      - name: Report repo cache usage
+        if: ${{ always() && inputs.save-ccache }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Keep one baseline per branch/board within 10GiB.
+          # Investigate caches saved under PR merge refs.
+          echo "=== Repository ppu-ccache-* entries ==="
+          gh cache list --repo "${GITHUB_REPOSITORY}" --key "ppu-ccache-" \
+            --limit 50 2>/dev/null || echo "(listing requires actions:read)"
+
+      - name: Prepare build logs
+        if: always() && steps.build.outcome != 'skipped'
+        continue-on-error: true
+        run: |
+          # Make logs readable even after build failure.
+          if [[ -f dist/compile.log ]]; then
+            if command -v sudo >/dev/null 2>&1; then
+              sudo chmod a+r dist/compile.log
+            else
+              chmod a+r dist/compile.log
+            fi
+          fi
+
+      - name: Upload build logs
+        if: always() && steps.build.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ppu-build-log-${{ inputs.board }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            dist/compile.log
+            ${{ runner.temp }}/mem-samples.log
+          if-no-files-found: ignore
+          retention-days: 14
+          overwrite: true
+
+      - name: Teardown container
+        if: always() && steps.container.outputs.container-name != ''
+        continue-on-error: true
+        env:
+          CONTAINER_NAME: ${{ steps.container.outputs.container-name }}
+        run: |
+          docker rm -f "${CONTAINER_NAME}" || true
+          df -h /
