@@ -930,7 +930,12 @@ struct ExpandableSegment {
 #endif
       if (h.shareable_handle) {
 #ifndef _WIN32
-        close(std::get<int>(*h.shareable_handle));
+        // Only POSIX-fd exports own a closable descriptor; fabric exports
+        // hold a CUmemFabricHandle (variant index 1) and must not be read
+        // as int, otherwise std::get throws std::bad_variant_access.
+        if (std::holds_alternative<int>(*h.shareable_handle)) {
+          close(std::get<int>(*h.shareable_handle));
+        }
 #endif
       }
 #ifdef USE_ROCM
