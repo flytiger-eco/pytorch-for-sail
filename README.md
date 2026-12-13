@@ -12,7 +12,7 @@ If you already have the deployment repository, enter it and skip the deployment 
 ```bash
 set -euo pipefail
 
-git clone --depth 1 --single-branch -b feature/v2.14.1-dev \
+git clone --depth 1 --single-branch -b v2.14.1 \
   https://github.com/flytiger-eco/pytorch-for-sail.git pytorch-cuda-compat
 cd pytorch-cuda-compat
 export COMPAT_ROOT="$PWD"
