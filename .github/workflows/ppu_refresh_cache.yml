@@ -24,7 +24,6 @@ on:
   push:
     branches:
       - 'v2.14.1'
-      - 'feature/v2.14.1-dev'
     paths:
       - '.github/workflows/ppu_refresh_cache.yml'
       - '.github/workflows/_ppu_build.yml'

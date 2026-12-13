@@ -4,7 +4,6 @@ on:
   pull_request:
     branches:
       - 'v2.14.1'
-      - 'feature/v2.14.1-dev'
     paths:
       - 'patches/**'
       - 'scripts/**'
@@ -15,7 +14,6 @@ on:
   push:
     branches:
       - 'v2.14.1'
-      - 'feature/v2.14.1-dev'
     paths:
       - 'patches/**'
       - 'scripts/**'
