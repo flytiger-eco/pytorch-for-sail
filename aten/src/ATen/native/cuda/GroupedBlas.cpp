@@ -21,6 +21,9 @@
 #include <ATen/native/cuda/RowwiseScaledMM.h>
 #include <ATen/native/cuda/ScaledGroupMM.h>
 #include <ATen/native/cuda/GroupMM.h>
+#if defined(USE_PPU)
+#include <ATen/native/cuda/ppu_opt_grouped_mm_kernels/PPUGroupedMM.h>
+#endif
 #if defined(USE_ROCM) && defined(USE_ROCM_CK_GEMM)
 #include <ATen/native/hip/ck_group_gemm.h>
 #endif
@@ -700,6 +703,15 @@ std::optional<c10::ScalarType> out_dtype) {
   bool use_fast_path = _scaled_mm_allowed_device(/*sm90_only*/true, /*sm100_only*/true) && a_b_and_out_are_bf16;
   const auto out_dtype_ = _resolve_grouped_mm_out_dtype(mat_a, mat_b, out_dtype);
   Tensor out = create_grouped_gemm_output_tensor(mat_a, mat_b, offs, out_dtype_);
+#if defined(USE_PPU)
+  // PPU0015 (sm8.9) ACTLIZE C++ fast path: bf16 2d x 3d, no bias, zero D2H.
+  // Admission failure keeps the native routing below; disable with
+  // TORCH_PPU_GROUPED_MM_DISABLE=1.
+  if (!bias.has_value() && offs.has_value() &&
+      at::native::ppu_grouped_mm::try_grouped_mm_bf16(mat_a, mat_b, *offs, out)) {
+    return out;
+  }
+#endif
   if (use_fast_path) {
     // fast path, no d2h sync needed
     at::cuda::detail::bf16bf16_grouped_mm(mat_a, mat_b, offs, bias, out);
