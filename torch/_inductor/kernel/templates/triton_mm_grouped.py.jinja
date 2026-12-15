@@ -374,6 +374,10 @@ def do_mma(a, b, accumulator):
 {%- else %}
                 {{store_output(("g", "idx_m", "idx_n"), "c", "mask", indent_width=16, val_shape=("BLOCK_M", "BLOCK_N"))}}
 {%- endif %}
+{%- if IS_PPU | default(false) %}
+                tidx += NUM_SMS * CTAS_PER_SM
+{%- else %}
                 tidx += NUM_SMS
+{%- endif %}
 
             iterated_tiles += num_tiles

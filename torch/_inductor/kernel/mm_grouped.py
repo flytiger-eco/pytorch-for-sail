@@ -1,5 +1,6 @@
 # mypy: allow-untyped-defs
 import logging
+import os
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -12,7 +13,7 @@ from torch._inductor.virtualized import V
 from torch.utils._triton import has_triton
 
 from ..ir import ChoiceCaller, Layout, TensorBox
-from ..lowering import register_lowering
+from ..lowering import empty_strided, register_lowering
 from ..select_algorithm import (
     autotune_select_algorithm,
     ExternKernelChoice,
@@ -23,6 +24,7 @@ from ..utils import (
     get_gpu_shared_memory,
     get_num_sms,
     has_free_symbols,
+    is_ppu_sm89,
     use_aten_gemm_kernels,
     use_blackwell_cutedsl_grouped_mm,
     use_nv_universal_gemm_template,
@@ -37,6 +39,12 @@ from .mm_common import (
 
 
 log = logging.getLogger(__name__)
+
+# Set PYTORCH_DISABLE_PPU_GROUPED_MM_OPT=1 before importing torch to restore
+# the pre-optimization grouped MM behavior on PPU sm89.
+_PPU_GROUPED_MM_OPT_DISABLED = (
+    os.environ.get("PYTORCH_DISABLE_PPU_GROUPED_MM_OPT") == "1"
+)
 aten = torch.ops.aten
 
 
@@ -65,9 +73,36 @@ _NV_CONFIGS = [
     for num_warps in [4, 8]
 ]
 
+_PPU_CONFIGS = [
+    Config(
+        {
+            "BLOCK_M": block_size_m,
+            "BLOCK_N": block_size_n,
+            "BLOCK_K": block_size_k,
+            "NUM_CONSUMER_GROUPS": 1,
+            "CTAS_PER_SM": ctas_per_sm,
+        },
+        num_stages=num_stages,
+        num_warps=num_warps,
+    )
+    for block_size_m in [16, 32, 64, 128]
+    for block_size_n in [64, 128, 256]
+    for num_stages in [3, 4]
+    for num_warps in [4, 8]
+    for block_size_k in [32, 64, 128, 256]
+    for ctas_per_sm in [1, 2, 4]
+]
+
 
 def grouped_mm_configs():
     return _NV_CONFIGS
+
+
+def grouped_mm_ppu_configs(device, use_tma_load=False):
+    if is_ppu_sm89(device):
+        if not use_tma_load:
+            return _PPU_CONFIGS
+    return grouped_mm_configs()
 
 
 def early_config_prune(g, m, dtsize, configs, named_args):
@@ -123,6 +158,33 @@ def early_config_prune(g, m, dtsize, configs, named_args):
         pruned_configs.append(config)
 
     return pruned_configs
+
+
+def _append_ppu_grouped_mm_choices(
+    choices, kernel_template, input_nodes, layout, mat_a, g, m, kwargs
+):
+    device = mat_a.get_device()
+    use_tma_load = kwargs["USE_TMA_LOAD"]
+    if use_tma_load:
+        use_tma_load = torch.cuda.get_device_capability(device) >= (9, 0)
+    ppu_kwargs = {**kwargs, "IS_PPU": True, "USE_TMA_LOAD": use_tma_load}
+    for config in early_config_prune(
+        g,
+        m,
+        mat_a.dtype.itemsize,
+        grouped_mm_ppu_configs(device, use_tma_load),
+        ppu_kwargs,
+    ):
+        ppu_config_kwargs = {"CTAS_PER_SM": 1, **config.kwargs}
+        kernel_template.maybe_append_choice(
+            choices,
+            input_nodes=input_nodes,
+            layout=layout,
+            num_stages=config.num_stages,
+            num_warps=config.num_warps,
+            **ppu_kwargs,
+            **ppu_config_kwargs,
+        )
 
 
 triton_grouped_mm_template = TritonTemplate(
@@ -220,12 +282,19 @@ def can_use_triton_kernel(
     bias: TensorBox | None,
     scale_result: TensorBox | None,
 ) -> bool:
-    if not (
-        torch.cuda.is_available()
-        and torch.cuda.get_device_capability() >= (9, 0)
-        and not torch.version.hip
-    ):
+    device = mat_a.get_device()
+    if not torch.cuda.is_available() or device.type != "cuda":
         return False
+    if is_ppu_sm89(device):
+        if _PPU_GROUPED_MM_OPT_DISABLED:
+            return False
+    else:
+        if not (
+            torch.cuda.is_available()
+            and torch.cuda.get_device_capability() >= (9, 0)
+            and not torch.version.hip
+        ):
+            return False
     if not has_triton():
         return False
 
@@ -256,6 +325,21 @@ def create_offsets(offs_box, m1_is_2d, m2_is_2d, m, n, k, alignment):
 
     end_hint = V.graph.sizevars.optimization_hint(end)
     noffs_hint = V.graph.sizevars.optimization_hint(offs_box.get_size()[0])
+    if is_ppu_sm89(offs_box.get_device()):
+        if not _PPU_GROUPED_MM_OPT_DISABLED:
+            if noffs_hint == 0:
+                return torch.empty(
+                    0, dtype=offs_box.get_dtype(), device=offs_box.get_device()
+                )
+            offs = torch.arange(1, noffs_hint + 1, dtype=torch.float32) * (
+                end_hint / noffs_hint
+            )
+            offs[:-1] = (offs[:-1] / alignment).round() * alignment
+            offs = offs.to(torch.int64)
+            offs[:-1].clamp_(min=0, max=(end_hint // alignment) * alignment)
+            offs[-1] = end_hint
+            return offs.to(dtype=offs_box.get_dtype(), device=offs_box.get_device())
+
     offs = torch.arange(1, noffs_hint + 1, dtype=torch.float32) * (
         end_hint / noffs_hint
     )
@@ -364,6 +448,15 @@ def _tuned_grouped_mm_common(
             k = V.graph.sizevars.check_equals(k1, k2)
             a_is_2d, b_is_2d = False, False
 
+    if is_ppu_sm89(mat_a.get_device()):
+        if not _PPU_GROUPED_MM_OPT_DISABLED:
+            if scale_a is not None and not is_nonzero:
+                return empty_strided(
+                    layout.size, layout.stride, dtype=layout.dtype, device=layout.device
+                )
+            if V.graph.sizevars.statically_known_equals(g, 0):
+                return aten_choice.output_node()
+
     if (
         is_nonzero
         and use_triton_template(layout)
@@ -394,18 +487,25 @@ def _tuned_grouped_mm_common(
             "USE_EXPERIMENTAL_MAKE_TENSOR_DESCRIPTOR": triton_has_experimental_make_tensor_descriptor,
         }
 
-        for config in early_config_prune(
-            g, m, mat_a.dtype.itemsize, grouped_mm_configs(), kwargs
-        ):
-            kernel_template.maybe_append_choice(
-                choices,
-                input_nodes=input_nodes,
-                layout=layout,
-                num_stages=config.num_stages,
-                num_warps=config.num_warps,
-                **kwargs,
-                **config.kwargs,
+        if is_ppu_sm89(mat_a.get_device()):
+            _append_ppu_grouped_mm_choices(
+                choices, kernel_template, input_nodes, layout, mat_a, g, m, kwargs
             )
+            if scaled and aten_choice in choices:
+                choices.remove(aten_choice)
+        else:
+            for config in early_config_prune(
+                g, m, mat_a.dtype.itemsize, grouped_mm_configs(), kwargs
+            ):
+                kernel_template.maybe_append_choice(
+                    choices,
+                    input_nodes=input_nodes,
+                    layout=layout,
+                    num_stages=config.num_stages,
+                    num_warps=config.num_warps,
+                    **kwargs,
+                    **config.kwargs,
+                )
 
     if use_blackwell_cutedsl_grouped_mm(
         mat_a, mat_b, layout, a_is_2d, b_is_2d, offs, bias, scale_result
