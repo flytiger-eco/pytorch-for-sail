@@ -11,6 +11,7 @@ from torch._inductor.test_case import TestCase as InductorTestCase
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
+    largeTensorTest,
     onlyCUDA,
 )
 from torch.testing._internal.common_utils import (
@@ -2101,6 +2102,82 @@ class TestGroupedMMNative(TestCase):
         self.assertEqual(storage[-1], torch.full_like(storage[-1], 13))
         self.assertEqual(storage[:, n:], torch.full_like(storage[:, n:], 13))
         self.assertEqual(out[active:], torch.full_like(out[active:], 13))
+
+    @onlyCUDA
+    @dtypes(torch.bfloat16, torch.float16, torch.float8_e4m3fn)
+    @parametrize("operand", ["a", "b", "out"])
+    @largeTensorTest("5GB")
+    def test_triton_large_pointer_offsets(self, device, dtype, operand):
+        from torch._native.ops.grouped_mm.triton_kernels import grouped_mm_triton
+
+        self.check_device(device)
+        k, n = 48, 144
+        a, b, offs, lengths = self.inputs(device, dtype, k, n, groups=3, rows_per_group=1)
+        expected = self.reference(a, b, lengths)
+        output_dtype = torch.float16 if dtype == torch.float16 else torch.bfloat16
+        out = torch.empty(3, n, device=device, dtype=output_dtype)
+        scales = {}
+        if dtype == torch.float8_e4m3fn:
+            sa = torch.rand(3, device=device) + 0.5
+            sb = torch.rand(3, n, device=device) + 0.5
+            expected *= sa.cpu().double()[:, None] * sb.cpu().double()
+            scales = {"scale_a": sa, "scale_b": sb, "fp8_native_dot": True}
+        stride = (1 << 30) + 128
+        self.assertLess(stride, 1 << 31)
+        self.assertGreater(2 * stride, (1 << 31) - 1)
+        if operand == "a":
+            padded = torch.empty_strided((3, k), (stride, 1), device=device, dtype=dtype)
+            padded.copy_(a)
+            a = padded
+        elif operand == "b":
+            padded = torch.empty_strided((3, k, n), (stride, 1, k), device=device, dtype=dtype)
+            padded.copy_(b)
+            b = padded
+        else:
+            out = torch.empty_strided((3, n), (stride, 1), device=device, dtype=output_dtype)
+        self.assertIs(grouped_mm_triton(a, b, offs, out=out, **scales), out)
+        self.assertEqual(out.cpu(), expected.to(output_dtype), atol=0.125, rtol=0.02)
+
+    @onlyCUDA
+    @dtypes(torch.float8_e4m3fn)
+    @parametrize("n", [128, 144])
+    @largeTensorTest("9GB")
+    def test_triton_large_scale_b_offset(self, device, dtype, n):
+        from torch._native.ops.grouped_mm.triton_kernels import grouped_mm_triton
+
+        self.check_device(device)
+        a, b, offs, lengths = self.inputs(device, dtype, k=48, n=n, groups=3, rows_per_group=1)
+        sa = torch.rand(3, device=device) + 0.5
+        sb = torch.rand(3, n, device=device) + 0.5
+        expected = self.reference(a, b, lengths) * sa.cpu().double()[:, None] * sb.cpu().double()
+        stride = (1 << 30) + 128
+        self.assertGreater(2 * stride, (1 << 31) - 1)
+        padded_sb = torch.empty_strided((3, n), (stride, 1), device=device, dtype=torch.float32)
+        padded_sb.copy_(sb)
+        actual = grouped_mm_triton(a, b, offs, scale_a=sa, scale_b=padded_sb, fp8_native_dot=True)
+        self.assertEqual(actual.cpu(), expected.to(torch.bfloat16), atol=0.125, rtol=0.02)
+
+    @onlyCUDA
+    @dtypes(torch.bfloat16)
+    @largeTensorTest("5GB")
+    def test_eager_66_experts_large_weight_offset(self, device, dtype):
+        from torch._native.ops.grouped_mm.triton_kernels import grouped_mm_triton
+
+        self.check_device(device)
+        groups, k, n = 66, 4096, 8192
+        a = torch.full((1, k), 0.125, device=device, dtype=dtype)
+        b = torch.empty(groups, n, k, device=device, dtype=dtype).transpose(-2, -1)
+        b[-1].fill_(0.25)
+        offs = torch.zeros(groups, device=device, dtype=torch.int32)
+        offs[-1] = 1
+        self.assertEqual((groups - 1) * b.stride(0), 2181038080)
+        self.assertTrue(self.impl._grouped_mm_cond(a, b, offs))
+        with patch("torch._native.ops.grouped_mm.triton_kernels.grouped_mm_triton",
+                   wraps=grouped_mm_triton) as launch:
+            actual = F.grouped_mm(a, b, offs=offs)
+            launch.assert_called_once()
+        expected = torch.full((1, n), k * 0.125 * 0.25, dtype=dtype)
+        self.assertEqual(actual.cpu(), expected, atol=0, rtol=0)
 
     @onlyCUDA
     @dtypes(torch.bfloat16, torch.float8_e4m3fn)
