@@ -27,6 +27,13 @@
 
 #include <ATen/native/transformers/cuda/mem_eff_attention/mem_eff_api.h>
 
+// PPU actlize 1.0.0: the PyTorchMemEffAttention kernels below build on the
+// CUTLASS 2.x TensorOp warp/threadblock API (cutlass/gemm/warp/
+// mma_tensor_op*.h, default_mma_core_ppu0010.h, ...) that was removed from
+// third_party/cutlass @ v1.0.0. The 47 generated kernel TUs are dropped in
+// aten/src/ATen/CMakeLists.txt and, with PPU_ACTLIZE100_DISABLE_MEM_EFF_ATTENTION
+// defined, this TU compiles to stubs that fail at runtime instead.
+#if !defined(PPU_ACTLIZE100_DISABLE_MEM_EFF_ATTENTION)
 // cutlass related include
 // moved from attention_forward.cu
 #include <ATen/native/transformers/cuda/mem_eff_attention/kernel_forward.h>
@@ -36,12 +43,14 @@
 #include <ATen/native/transformers/cuda/mem_eff_attention/kernel_backward.h>
 #include <ATen/native/transformers/cuda/mem_eff_attention/kernels/cutlassB.h>
 #include <ATen/native/transformers/cuda/mem_eff_attention/gemm_kernel_utils.h>
+#endif
 
 // #define DEBUG
 
 namespace at {
 
 namespace native {
+#if !defined(PPU_ACTLIZE100_DISABLE_MEM_EFF_ATTENTION)
 // namespace {
 
 /*
@@ -1190,5 +1199,62 @@ mem_efficient_attention_backward_cutlass_origin(
 #endif // USE_ROCM
   return std::make_tuple(std::move(grad_q), std::move(grad_k), std::move(grad_v), std::move(grad_bias));
 }
+#else
+// PPU actlize 1.0.0 stubs: keep the entry points linkable and fail loudly when
+// a caller reaches the cutlass memory-efficient attention path.
+std::tuple<Tensor, Tensor, Tensor, Tensor, c10::SymInt, c10::SymInt>
+efficient_attention_forward_cutlass_origin(
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& value,
+    const std::optional<at::Tensor>& bias,
+    const std::optional<at::Tensor>& seqstart_q,
+    const std::optional<at::Tensor>& seqstart_k,
+    const std::optional<int64_t> max_seqlen_q_,
+    const std::optional<int64_t> max_seqlen_k_,
+    double dropout_p,
+    int64_t custom_mask_type,
+    bool compute_logsumexp,
+    std::optional<double> scale,
+    const std::optional<at::Tensor>& seqlen_k,
+    const std::optional<int64_t> window_size) {
+  TORCH_CHECK_NOT_IMPLEMENTED(
+      false,
+      "efficient_attention_forward_cutlass_origin: disabled in this build "
+      "(PPU_ACTLIZE100_DISABLE_MEM_EFF_ATTENTION): the CUTLASS-based "
+      "mem_eff_attention kernels are not available with actlize 1.0.0");
+  return {};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+mem_efficient_attention_backward_cutlass_origin(
+    const at::Tensor& grad_out_,
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& value,
+    const std::optional<at::Tensor>& kernel_bias,
+    const at::Tensor& out,
+    const std::optional<at::Tensor>& cu_seqlens_q_dummy,
+    const std::optional<at::Tensor>& cu_seqlens_k_dummy,
+    int64_t max_seqlen_q,
+    int64_t max_seqlen_k,
+    const at::Tensor& logsumexp,
+    double dropout_p,
+    const at::Tensor& philox_seed,
+    const at::Tensor& philox_offset,
+    int64_t custom_mask_type,
+    const bool bias_requires_grad,
+    const std::optional<double> scale,
+    std::optional<int64_t> num_splits_key,
+    const std::optional<int64_t> window_size,
+    const bool shared_storage_dqdkdv) {
+  TORCH_CHECK_NOT_IMPLEMENTED(
+      false,
+      "mem_efficient_attention_backward_cutlass_origin: disabled in this build "
+      "(PPU_ACTLIZE100_DISABLE_MEM_EFF_ATTENTION): the CUTLASS-based "
+      "mem_eff_attention kernels are not available with actlize 1.0.0");
+  return {};
+}
+#endif
 }   //namespace native
 }   //namespace at

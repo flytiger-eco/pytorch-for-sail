@@ -288,6 +288,15 @@ if(USE_MEM_EFF_ATTENTION)
     file(GLOB mem_eff_attention_cuda_kernels_cu "native/transformers/cuda/mem_eff_attention/kernels/*.cu")
   endif()
 
+  if(PPU_ACTLIZE100_DISABLE_MEM_EFF_ATTENTION)
+    # PPU actlize 1.0.0: the 47 generated cutlass*_{f16,bf16,f32}_*.cu kernel TUs
+    # need the CUTLASS 2.x TensorOp warp API removed from third_party/cutlass
+    # v1.0.0. mem_eff_api.cu stays in the build and resolves to TORCH_CHECK
+    # stubs under the same macro.
+    message(STATUS "PPU actlize 1.0.0: disabling cutlass mem_eff_attention kernel TUs")
+    set(mem_eff_attention_cuda_kernels_cu "")
+  endif()
+
   list(APPEND native_transformers_cuda_cu ${mem_eff_attention_cuda_cu})
   list(APPEND native_transformers_cuda_cu ${mem_eff_attention_cuda_kernels_cu})
   list(APPEND native_transformers_cuda_cpp ${mem_eff_attention_cuda_cpp})
