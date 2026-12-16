@@ -576,8 +576,15 @@ if(USE_PPU)
   endif()
   if(USE_MEM_EFF_ATTENTION)
     set_source_files_properties(${PPU_MEM_EFF_ATTENTION_CUDA_SOURCES} PROPERTIES COMPILE_FLAGS "--use_fast_math")
-    message(STATUS "PPU_MEM_EFF_ATTENTION_CUDA_SOURCES: ${PPU_MEM_EFF_ATTENTION_CUDA_SOURCES}")
   endif()
+  if(PPU_MEM_EFF_CUTLASS3)
+    # Per-source macro (must not be a global compile definition).
+    set_property(SOURCE
+      ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/transformers/cuda/mem_eff_attention/mem_eff_api.cu
+      ${PPU_MEM_EFF_CUTLASS3_CU_SOURCES}
+      APPEND PROPERTY COMPILE_DEFINITIONS PPU_MEM_EFF_CUTLASS3=1)
+  endif()
+  message(STATUS "PPU_MEM_EFF_ATTENTION_CUDA_SOURCES: ${PPU_MEM_EFF_ATTENTION_CUDA_SOURCES}")
 endif()
 
 if(USE_CUDA)

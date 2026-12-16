@@ -1007,6 +1007,10 @@ option(
   PPU_ACTLIZE100_DISABLE_CUTLASS_GROUPED_GEMM
   "Disable the CUTLASS grouped GEMM fast path of nested bmm (actlize 1.0.0)"
   ON)
+option(
+  PPU_MEM_EFF_CUTLASS3
+  "Build the CUTLASS 3-style PPU mem_eff_attention kernels (cutlass3/)"
+  ON)
 
 #
 # Cannot be put into Dependencies.cmake due circular dependency:
