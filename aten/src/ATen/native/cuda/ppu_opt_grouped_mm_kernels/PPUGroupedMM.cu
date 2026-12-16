@@ -110,45 +110,24 @@ __global__ void ppu_gg_prepare_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// Host-side workspace cache + launcher (C bridge to the ATen-side admission
+// Host-side launcher (C bridge to the ATen-side admission
 // wrapper in PPUGroupedMM.cpp; keep this TU free of ATen headers because it
 // is compiled by hgcc against the hggc runtime).
 // ---------------------------------------------------------------------------
 namespace {
-struct Workspace {
-  void* ptr = nullptr;
-  int cap_groups = 0;
-};
-Workspace g_ws;
-int g_cu_count = 0;
-
-// layout per group: ptr_A(8) ptr_B(8) ptr_D(8) dA(16) dB(16) dD(16) shape(12->16)
-constexpr int64_t kPerGroup = 88;
-
-bool ensure_workspace(int G) {
-  if (G <= g_ws.cap_groups) return true;
-  int cap = G < 4096 ? 4096 : G;
-  if (g_ws.ptr) hggcFree(g_ws.ptr);
-  hggcError_t e = hggcMalloc(&g_ws.ptr, (size_t)cap * kPerGroup);
-  if (e != hggcSuccess) { g_ws.ptr = nullptr; g_ws.cap_groups = 0; return false; }
-  g_ws.cap_groups = cap;
-  return true;
-}
+static_assert(sizeof(void*) == 8);
+static_assert(sizeof(StrideA) == 16 && sizeof(StrideB) == 16 && sizeof(StrideD) == 16);
+static_assert(sizeof(UnderlyingShape) <= 16);
+static_assert(alignof(UnderlyingShape) <= 8);
 }  // namespace
 
 extern "C" int ppu_gg_grouped_mm_bf16(
     const void* A, const void* B, void* D, const int32_t* offs,
-    int G, int N, int K, int64_t ldD, void* stream) {
+    int G, int N, int K, int64_t ldD, void* workspace,
+    int device_id, int cu_count, void* stream) {
   if (G <= 0 || G > 1024) return 1;
-  if (!ensure_workspace(G)) return 2;
-  if (g_cu_count == 0) {
-    hggcDeviceProp props;
-    int dev = 0;
-    hggcGetDevice(&dev);
-    hggcGetDeviceProperties(&props, dev);
-    g_cu_count = props.multiProcessorCount;
-  }
-  char* ws = (char*)g_ws.ptr;
+  if (workspace == nullptr || device_id < 0 || cu_count <= 0) return 2;
+  char* ws = static_cast<char*>(workspace);
   auto ptr_A = (const ElementA**)ws;
   auto ptr_B = (const ElementB**)(ws + 8 * G);
   auto ptr_D = (ElementC**)(ws + 16 * G);
@@ -161,10 +140,11 @@ extern "C" int ppu_gg_grouped_mm_bf16(
   ppu_gg_prepare_kernel<<<1, G, 0, s>>>(offs, G, N, K,
       (const ElementA*)A, (const ElementB*)B, (ElementC*)D, ldD,
       ptr_A, ptr_B, ptr_D, dA, dB, dD, shapes);
+  if (hggcGetLastError() != hggcSuccess) return 6;
 
   cutlass::KernelHardwareInfo hw_info;
-  hw_info.device_id = 0;
-  hw_info.cu_count = g_cu_count;
+  hw_info.device_id = device_id;
+  hw_info.cu_count = cu_count;
 
   typename Gemm::Arguments arguments{
       cutlass::gemm::GemmUniversalMode::kGrouped,
@@ -176,7 +156,7 @@ extern "C" int ppu_gg_grouped_mm_bf16(
 
   Gemm gemm;
   if (gemm.can_implement(arguments) != cutlass::Status::kSuccess) return 3;
-  if (gemm.initialize(arguments, nullptr) != cutlass::Status::kSuccess) return 4;
+  if (gemm.initialize(arguments, nullptr, s) != cutlass::Status::kSuccess) return 4;
   if (gemm.run(s) != cutlass::Status::kSuccess) return 5;
   return 0;
 }
