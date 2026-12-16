@@ -1,9 +1,14 @@
+// PPU actlize 1.0.0: the semi-structured sparse kernels need
+// cutlass/gemm/device/gemm_sparse_with_visitor.h, which dropped out of
+// third_party/cutlass @ v1.0.0. With
+// PPU_ACTLIZE100_DISABLE_SPARSE_SEMI_STRUCTURED defined this TU falls back to
+// its "CUTLASS not supported" stubs.
 #include <ATen/ATen.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/cuda/CUDAUtils.h>
 #include <ATen/Dispatch.h>
 
-#if defined(USE_ROCM) || defined(_MSC_VER)
+#if defined(USE_ROCM) || defined(_MSC_VER) || defined(PPU_ACTLIZE100_DISABLE_SPARSE_SEMI_STRUCTURED)
 #else
 #include <cuda_runtime.h>
 #include <cutlass/cutlass.h>
@@ -16,7 +21,7 @@
 #include <type_traits>
 #include <tuple>
 
-#if defined(USE_ROCM) || defined(_MSC_VER)
+#if defined(USE_ROCM) || defined(_MSC_VER) || defined(PPU_ACTLIZE100_DISABLE_SPARSE_SEMI_STRUCTURED)
 #else
 #define CUTLASS_STATUS_CHECK(status)                                      \
   {                                                                       \
@@ -31,7 +36,7 @@ namespace {
 
 namespace at::native {
 
-#if defined(USE_ROCM) || defined(_MSC_VER)
+#if defined(USE_ROCM) || defined(_MSC_VER) || defined(PPU_ACTLIZE100_DISABLE_SPARSE_SEMI_STRUCTURED)
 #else
 // Wrapper function for CUTLASS sparse GEMM implementation, used
 // solely to simplify dispatching from
@@ -613,7 +618,7 @@ Tensor _sparse_semi_structured_linear(
                     "removed in a future PyTorch release.  Please use "
                     "_sparse_semi_structured_mm/_sparse_semi_structured_addmm "
                     "instead.");
-#if defined(USE_ROCM) || defined(_MSC_VER)
+#if defined(USE_ROCM) || defined(_MSC_VER) || defined(PPU_ACTLIZE100_DISABLE_SPARSE_SEMI_STRUCTURED)
     TORCH_CHECK(false, "_sparse_semi_structured_linear: CUTLASS not supported");
     return Tensor{};
 #else

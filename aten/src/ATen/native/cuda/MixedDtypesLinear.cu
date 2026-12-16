@@ -1,8 +1,13 @@
+// PPU actlize 1.0.0: cutlass_extensions builds on the CUTLASS 2.x TensorOp
+// warp API (mma_tensor_op_dequantizer.h, arch/memory_sm75.h, ...) that
+// third_party/cutlass @ v1.0.0 no longer ships. With
+// PPU_ACTLIZE100_DISABLE_CUTLASS_EXTENSIONS defined this TU falls back to its
+// platform stub (TORCH_CHECK at runtime).
 #include <ATen/ATen.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/cuda/CUDAUtils.h>
 
-#if defined(USE_ROCM) || defined(_MSC_VER)
+#if defined(USE_ROCM) || defined(_MSC_VER) || defined(PPU_ACTLIZE100_DISABLE_CUTLASS_EXTENSIONS)
 // Doesn't work on ROCm or Windows yet
 // TODO: Add compiler warning? Add PyTorch config flag?
 #else
@@ -20,7 +25,7 @@
 #include <ATen/native/cuda/cutlass_extensions/gemm/threadblock/default_mma.h>
 #endif
 
-#if defined(USE_ROCM) || defined(_MSC_VER)
+#if defined(USE_ROCM) || defined(_MSC_VER) || defined(PPU_ACTLIZE100_DISABLE_CUTLASS_EXTENSIONS)
 // Doesn't work on ROCm or Windows yet
 #else
 #define CUTLASS_STATUS_CHECK(status)                                      \
@@ -32,7 +37,7 @@
 
 namespace at::native {
 
-#if defined(USE_ROCM) || defined(_MSC_VER)
+#if defined(USE_ROCM) || defined(_MSC_VER) || defined(PPU_ACTLIZE100_DISABLE_CUTLASS_EXTENSIONS)
 // Doesn't work on ROCm or Windows yet or old compiler
 #else
 template<typename ElementInputA, typename ElementInputB, typename EpilogueTag>
@@ -198,7 +203,7 @@ _mixed_dtypes_linear(const Tensor& input, const Tensor& weight,
                      const Tensor& scale,
                      const std::optional<Tensor>& bias_opt,
                      const std::optional<std::string_view> activation_opt) {
-#if defined(USE_ROCM) || defined(_MSC_VER)
+#if defined(USE_ROCM) || defined(_MSC_VER) || defined(PPU_ACTLIZE100_DISABLE_CUTLASS_EXTENSIONS)
   TORCH_CHECK(false, "_mixed_dtypes_linear: not compiled for this platform");
   return Tensor{};
 #else

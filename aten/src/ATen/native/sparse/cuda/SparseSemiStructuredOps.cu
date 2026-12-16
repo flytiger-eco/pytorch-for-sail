@@ -1,9 +1,14 @@
+// PPU actlize 1.0.0: the semi-structured sparse kernels need
+// cutlass/gemm/device/gemm_sparse_with_visitor.h, which dropped out of
+// third_party/cutlass @ v1.0.0. With
+// PPU_ACTLIZE100_DISABLE_SPARSE_SEMI_STRUCTURED defined this TU falls back to
+// its "CUTLASS not supported" stubs.
 #include <ATen/ATen.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/cuda/CUDAUtils.h>
 #include <ATen/Dispatch.h>
 
-#if defined(USE_ROCM) || defined(_MSC_VER)
+#if defined(USE_ROCM) || defined(_MSC_VER) || defined(PPU_ACTLIZE100_DISABLE_SPARSE_SEMI_STRUCTURED)
 #else
 #include <cuda_runtime.h>
 #include <cutlass/cutlass.h>
@@ -16,7 +21,7 @@
 #include <type_traits>
 #include <tuple>
 
-#if defined(USE_ROCM) || defined(_MSC_VER)
+#if defined(USE_ROCM) || defined(_MSC_VER) || defined(PPU_ACTLIZE100_DISABLE_SPARSE_SEMI_STRUCTURED)
 #else
 #define CUTLASS_STATUS_CHECK(status)                                    \
   {                                                                     \
@@ -28,7 +33,7 @@
 
 namespace at::native {
 
-#if defined(USE_ROCM) || defined(_MSC_VER)
+#if defined(USE_ROCM) || defined(_MSC_VER) || defined(PPU_ACTLIZE100_DISABLE_SPARSE_SEMI_STRUCTURED)
 #else
 // Wrapper function for CUTLASS sparse GEMM implementation, used
 // solely to simplify dispatching from
@@ -526,7 +531,7 @@ Tensor sparse_semi_structured_mad_op(
       const Tensor& mat1, const Tensor& mat1_meta, const Tensor& mat2,
       const std::optional<Tensor>& input_opt, const Scalar& alpha,
       const Scalar& beta, const std::optional<c10::ScalarType> out_dtype_opt) {
-#if defined(USE_ROCM) || defined(_MSC_VER)
+#if defined(USE_ROCM) || defined(_MSC_VER) || defined(PPU_ACTLIZE100_DISABLE_SPARSE_SEMI_STRUCTURED)
     TORCH_CHECK(false, __func__, " : CUTLASS not supported");
     return Tensor{};
 #else
@@ -818,7 +823,7 @@ Tensor _sparse_semi_structured_addmm(
 // Following is just for testing purposes.
 namespace at::native {
 
-#if defined(USE_ROCM) || defined(_MSC_VER)
+#if defined(USE_ROCM) || defined(_MSC_VER) || defined(PPU_ACTLIZE100_DISABLE_SPARSE_SEMI_STRUCTURED)
 #else
 // Copied from tools/util/include/host_reorder.h, from CUTLASS source
 // tree.  This is for simplicity - namely, this file is not under
@@ -856,7 +861,7 @@ static void reorder_meta(cutlass::TensorRef<Element, LayoutDest> dest,
 
 std::tuple<Tensor, Tensor>
 _to_sparse_semi_structured(const Tensor& dense) {
-#if defined(USE_ROCM) || defined(_MSC_VER)
+#if defined(USE_ROCM) || defined(_MSC_VER) || defined(PPU_ACTLIZE100_DISABLE_SPARSE_SEMI_STRUCTURED)
   TORCH_CHECK(false, __func__, " : CUTLASS not supported");
   return std::make_tuple(Tensor{}, Tensor{});
 #else
