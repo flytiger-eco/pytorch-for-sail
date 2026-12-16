@@ -26,6 +26,7 @@ def _gg_kernel(
     stride_cm, stride_cn,
     stride_sbg,
     IS_FP8: tl.constexpr, FP8_DOT: tl.constexpr,
+    EVEN_K: tl.constexpr, EVEN_N: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
     GROUP_M: tl.constexpr, NUM_PROGS: tl.constexpr,
 ):
@@ -74,9 +75,21 @@ def _gg_kernel(
         b_ptrs = b_ptr + g_sel * stride_bg + rk[:, None] * stride_bk + rn[None, :] * stride_bn
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
         m_mask = rm[:, None] < m_end
+        n_mask = rn < N
         for _k in range(0, K, BLOCK_K):
-            a = tl.load(a_ptrs, mask=m_mask, other=0.0)
-            b = tl.load(b_ptrs)
+            if EVEN_K:
+                a = tl.load(a_ptrs, mask=m_mask, other=0.0)
+                if EVEN_N:
+                    b = tl.load(b_ptrs)
+                else:
+                    b = tl.load(b_ptrs, mask=n_mask[None, :], other=0.0)
+            else:
+                k_mask = _k + rk < K
+                a = tl.load(a_ptrs, mask=m_mask & k_mask[None, :], other=0.0)
+                if EVEN_N:
+                    b = tl.load(b_ptrs, mask=k_mask[:, None], other=0.0)
+                else:
+                    b = tl.load(b_ptrs, mask=k_mask[:, None] & n_mask[None, :], other=0.0)
             if IS_FP8:
                 if FP8_DOT:
                     acc = tl.dot(a, b, acc)
@@ -88,11 +101,17 @@ def _gg_kernel(
             b_ptrs += BLOCK_K * stride_bk
         if IS_FP8:
             sa = tl.load(sa_ptr + rm, mask=rm < m_end, other=0.0)
-            sb = tl.load(sb_ptr + g_sel * stride_sbg + rn)
+            if EVEN_N:
+                sb = tl.load(sb_ptr + g_sel * stride_sbg + rn)
+            else:
+                sb = tl.load(sb_ptr + g_sel * stride_sbg + rn, mask=n_mask, other=0.0)
             acc = acc * sa[:, None] * sb[None, :]
         c = acc.to(c_ptr.dtype.element_ty)
         c_ptrs = c_ptr + rm[:, None] * stride_cm + rn[None, :] * stride_cn
-        tl.store(c_ptrs, c, mask=m_mask)
+        if EVEN_N:
+            tl.store(c_ptrs, c, mask=m_mask)
+        else:
+            tl.store(c_ptrs, c, mask=m_mask & n_mask[None, :])
 
 
 def grouped_mm_triton(a, b, offs, scale_a=None, scale_b=None,
@@ -113,18 +132,20 @@ def grouped_mm_triton(a, b, offs, scale_a=None, scale_b=None,
     is_fp8 = a.dtype == torch.float8_e4m3fn
     dummy = a
     sb_stride = scale_b.stride(0) if scale_b is not None else 0
-    _gg_kernel[(num_progs,)](
-        a, b, out, offs,
-        scale_a if scale_a is not None else dummy,
-        scale_b if scale_b is not None else dummy,
-        G, N, K,
-        a.stride(0), a.stride(1),
-        b.stride(0), b.stride(1), b.stride(2),
-        out.stride(0), out.stride(1),
-        sb_stride,
-        IS_FP8=is_fp8, FP8_DOT=(is_fp8 and fp8_native_dot),
-        BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K,
-        GROUP_M=GROUP_M, NUM_PROGS=num_progs,
-        num_warps=num_warps, num_stages=num_stages,
-    )
+    with torch.cuda.device(a.device):
+        _gg_kernel[(num_progs,)](
+            a, b, out, offs,
+            scale_a if scale_a is not None else dummy,
+            scale_b if scale_b is not None else dummy,
+            G, N, K,
+            a.stride(0), a.stride(1),
+            b.stride(0), b.stride(1), b.stride(2),
+            out.stride(0), out.stride(1),
+            sb_stride,
+            IS_FP8=is_fp8, FP8_DOT=(is_fp8 and fp8_native_dot),
+            EVEN_K=(K % BLOCK_K == 0), EVEN_N=(N % BLOCK_N == 0),
+            BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K,
+            GROUP_M=GROUP_M, NUM_PROGS=num_progs,
+            num_warps=num_warps, num_stages=num_stages,
+        )
     return out

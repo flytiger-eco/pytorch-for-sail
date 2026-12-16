@@ -10,11 +10,9 @@ Dispatch:
   and all error semantics stay exactly native (including the sm90-only gate
   that rejects unsupported FP8 shapes on this device).
 
-Hybrid dispatch: for very large per-group problems (K*N >= 4M, e.g. the
-skewed MoE case 1536x4096) per-group cuBLAS is already near peak and the
-fused template's group-scan + tail masking is a net loss (see
-grouped_gemm_tuning_report.md); cond returns False there so the native
-fallback runs.
+Large shapes remain eligible for Triton. Measured slower BF16 shapes fall
+back to cuBLAS in both this layer and ACTLIZE. Other misses retain native
+routing, including the ACTLIZE BF16 path.
 
 Registration is gated on the PPU environment marker (torch.cuda.USE_PPU,
 set from PPU_SDK) and triton DSL availability; no CUDA-initializing API is
@@ -32,13 +30,11 @@ from ... import triton_utils as tu
 
 log = logging.getLogger(__name__)
 
-# Hybrid-dispatch threshold: route K*N >= 4M to the native per-group fallback.
-_LARGE_GROUP_KN = 4_000_000
+_BF16_CUBLAS_SHAPES = frozenset({(8, 4096, 4096, 1536)})
 
 _CFG = {
     ("bf16", 8, 976, 2304, 768):   dict(BLOCK_M=64,  BLOCK_N=256, BLOCK_K=64, GROUP_M=8, num_warps=8, num_stages=3, CTAS_PER_SM=2),
     ("bf16", 8, 4112, 2304, 768):  dict(BLOCK_M=128, BLOCK_N=128, BLOCK_K=64, GROUP_M=1, num_warps=8, num_stages=3, CTAS_PER_SM=2),
-    ("bf16", 8, 4096, 4096, 1536): dict(BLOCK_M=128, BLOCK_N=128, BLOCK_K=64, GROUP_M=8, num_warps=8, num_stages=4, CTAS_PER_SM=2),
     ("bf16", 16, 3040, 2048, 1024): dict(BLOCK_M=128, BLOCK_N=128, BLOCK_K=64, GROUP_M=8, num_warps=8, num_stages=4, CTAS_PER_SM=2),
     ("fp8", 8, 976, 2304, 768):    dict(BLOCK_M=64,  BLOCK_N=256, BLOCK_K=64, GROUP_M=1, num_warps=8, num_stages=5, CTAS_PER_SM=2, fp8_native_dot=True),
     ("fp8", 8, 4112, 2304, 768):   dict(BLOCK_M=128, BLOCK_N=256, BLOCK_K=32, GROUP_M=8, num_warps=8, num_stages=4, CTAS_PER_SM=2, fp8_native_dot=True),
@@ -82,6 +78,11 @@ def _is_ppu_sm89(device: torch.device) -> bool:
 
 
 def _grouped_mm_cond(mat_a, mat_b, offs=None, bias=None, out_dtype=None) -> bool:
+    if offs is None:
+        return False
+    tensors = (mat_a, mat_b, offs)
+    if any(not t.is_cuda or t.device != mat_a.device for t in tensors):
+        return False
     if bias is not None:
         return False
     if mat_a.dtype not in (torch.bfloat16, torch.float16):
@@ -89,6 +90,8 @@ def _grouped_mm_cond(mat_a, mat_b, offs=None, bias=None, out_dtype=None) -> bool
     if mat_b.dtype != mat_a.dtype:
         return False
     if mat_a.dim() != 2 or mat_b.dim() != 3:
+        return False
+    if mat_a.size(0) == 0 or mat_b.size(0) == 0:
         return False
     if offs is None or offs.dim() != 1 or offs.dtype != torch.int32:
         return False
@@ -101,11 +104,13 @@ def _grouped_mm_cond(mat_a, mat_b, offs=None, bias=None, out_dtype=None) -> bool
     K, N = mat_a.size(1), mat_b.size(2)
     if mat_a.size(1) != mat_b.size(1):
         return False
-    if K % 16 != 0 or N % 16 != 0 or mat_b.size(1) % 16 != 0:
-        return False
-    if K * N >= _LARGE_GROUP_KN:
+    if K <= 0 or N <= 0 or K % 16 != 0 or N % 16 != 0:
         return False
     if out_dtype is not None and out_dtype != mat_a.dtype:
+        return False
+    if mat_a.dtype == torch.bfloat16 and (
+        mat_b.size(0), mat_a.size(0), N, K
+    ) in _BF16_CUBLAS_SHAPES:
         return False
     return _is_ppu_sm89(mat_a.device)
 
@@ -125,9 +130,16 @@ def _grouped_mm_impl(mat_a, mat_b, offs=None, bias=None, out_dtype=None):
 
 def _scaled_grouped_mm_cond(mat_a, mat_b, scale_a, scale_b, offs=None, bias=None,
                             scale_result=None, out_dtype=None, use_fast_accum=False) -> bool:
+    if offs is None:
+        return False
+    tensors = (mat_a, mat_b, offs, scale_a, scale_b)
+    if any(not t.is_cuda or t.device != mat_a.device for t in tensors):
+        return False
     if mat_a.dtype != torch.float8_e4m3fn or mat_b.dtype != torch.float8_e4m3fn:
         return False
     if mat_a.dim() != 2 or mat_b.dim() != 3:
+        return False
+    if mat_a.size(0) == 0 or mat_b.size(0) == 0:
         return False
     if offs is None or offs.dim() != 1 or offs.dtype != torch.int32:
         return False
@@ -153,7 +165,8 @@ def _scaled_grouped_mm_cond(mat_a, mat_b, scale_a, scale_b, offs=None, bias=None
         return False
     if mat_a.size(1) != mat_b.size(1):
         return False
-    if mat_a.size(1) % 16 != 0 or mat_b.size(1) % 16 != 0 or mat_b.size(2) % 16 != 0:
+    K, N = mat_a.size(1), mat_b.size(2)
+    if K <= 0 or N <= 0 or K % 16 != 0 or N % 16 != 0:
         return False
     return _is_ppu_sm89(mat_a.device)
 

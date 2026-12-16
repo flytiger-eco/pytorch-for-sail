@@ -423,6 +423,21 @@ class TestGroupedMMIsolation(TestCase):
         self.assertEqual(set(calls), set(gates))
 
     @parametrize("ppu_version", [None, "13.0"])
+    @parametrize("cc", [80, 89, 90])
+    @parametrize("sms", [39, 68])
+    def test_is_big_gpu_ppu(self, ppu_version, cc, sms):
+        self.utils.is_big_gpu.cache_clear()
+        self.addCleanup(self.utils.is_big_gpu.cache_clear)
+        props = SimpleNamespace(cc=cc, multi_processor_count=sms)
+        with (
+            patch.object(torch.version, "ppu", ppu_version, create=True),
+            patch.object(torch.version, "hip", None),
+            patch.object(self.utils.DeviceProperties, "create", return_value=props),
+        ):
+            expected = bool(ppu_version and cc <= 89) or sms >= 68
+            self.assertEqual(self.utils.is_big_gpu(torch.device("cuda:0")), expected)
+
+    @parametrize("ppu_version", [None, "13.0"])
     @parametrize("capability", [(8, 0), (8, 6), (8, 9), (9, 0)])
     @parametrize("device_type", [None, "cpu", "cuda"])
     def test_ppu_sm89_helper(self, ppu_version, capability, device_type):
@@ -1941,7 +1956,312 @@ class TestGroupedMMCPU(InductorTestCase):
         self.assertNotIn("triton_tem_fused", "\n".join(code))
 
 
+class TestGroupedMMAdmission(TestCase):
+    def setUp(self):
+        super().setUp()
+        from torch._native.ops.grouped_mm import impl
+
+        self.impl = impl
+
+    def inputs(self, scaled=False, m=128, g=2, k=64, n=128):
+        shapes = [(m, k), (g, k, n), (g,)]
+        types = [torch.bfloat16, torch.bfloat16, torch.int32]
+        if scaled:
+            shapes += [(m,), (g, n)]
+            types = [torch.float8_e4m3fn, torch.float8_e4m3fn, torch.int32,
+                     torch.float32, torch.float32]
+        tensors = []
+        for shape, dtype in zip(shapes, types):
+            tensor = Mock(spec=torch.Tensor)
+            tensor.is_cuda = True
+            tensor.device = torch.device("cuda:0")
+            tensor.dtype = dtype
+            tensor.dim.return_value = len(shape)
+            tensor.size.side_effect = lambda dim, shape=shape: shape[dim]
+            tensor.stride.return_value = 1
+            tensor.is_contiguous.return_value = True
+            tensors.append(tensor)
+        return tensors
+
+    def condition(self, tensors, scaled):
+        a, b, offs, *scales = tensors
+        if scaled:
+            return self.impl._scaled_grouped_mm_cond(a, b, *scales, offs=offs)
+        return self.impl._grouped_mm_cond(a, b, offs=offs)
+
+    @parametrize("scaled", [False, True])
+    @parametrize("bad_device", ["cpu", "cuda:1"])
+    def test_device_rejection(self, scaled, bad_device):
+        for index in range(5 if scaled else 3):
+            with self.subTest(index=index):
+                tensors = self.inputs(scaled)
+                tensors[index].device = torch.device(bad_device)
+                tensors[index].is_cuda = bad_device != "cpu"
+                with patch.object(self.impl, "_is_ppu_sm89") as query:
+                    self.assertFalse(self.condition(tensors, scaled))
+                    query.assert_not_called()
+
+    @parametrize("scaled", [False, True])
+    @parametrize("empty", ["rows", "groups", "k", "n"])
+    def test_empty_rejection(self, scaled, empty):
+        kwargs = {"rows": {"m": 0}, "groups": {"g": 0},
+                  "k": {"k": 0}, "n": {"n": 0}}[empty]
+        with patch.object(self.impl, "_is_ppu_sm89") as query:
+            self.assertFalse(self.condition(self.inputs(scaled, **kwargs), scaled))
+            query.assert_not_called()
+
+    @parametrize("scaled", [False, True])
+    def test_large_shape_admitted(self, scaled):
+        tensors = self.inputs(scaled, m=4096, g=8, k=4096, n=4096)
+        with patch.object(self.impl, "_is_ppu_sm89", return_value=True):
+            self.assertTrue(self.condition(tensors, scaled))
+        config = self.impl._pick_config("fp8" if scaled else "bf16", 8, 4096, 4096, 4096)
+        self.assertEqual(config["CTAS_PER_SM"], 2)
+
+    @parametrize("dtype", [torch.bfloat16, torch.float16, torch.float8_e4m3fn])
+    def test_skew_shape_routing(self, dtype):
+        scaled = dtype == torch.float8_e4m3fn
+        tensors = self.inputs(scaled, m=4096, g=8, k=1536, n=4096)
+        tensors[0].dtype = tensors[1].dtype = dtype
+        with patch.object(self.impl, "_is_ppu_sm89", return_value=True) as query:
+            self.assertEqual(self.condition(tensors, scaled), dtype != torch.bfloat16)
+            if dtype == torch.bfloat16:
+                query.assert_not_called()
+            else:
+                query.assert_called_once()
+        self.assertNotIn(("bf16", 8, 4096, 4096, 1536), self.impl._CFG)
+
+
+@unittest.skipIf(
+    not (getattr(torch.version, "ppu", None) and TEST_CUDA and has_triton()),
+    "Requires PPU and Triton",
+)
+class TestGroupedMMNative(TestCase):
+    def setUp(self):
+        super().setUp()
+        from torch._native.ops.grouped_mm import impl
+
+        self.impl = impl
+
+    def check_device(self, device):
+        if not self.impl._is_ppu_sm89(torch.device(device)):
+            self.skipTest("Requires PPU SM89")
+
+    def inputs(self, device, dtype, k=128, n=256, groups=4, rows_per_group=17):
+        lengths = [0, 47, 0, 81] if groups == 4 else [rows_per_group] * groups
+        a = torch.randn(sum(lengths), k, device=device, dtype=torch.float32).to(dtype)
+        b = torch.randn(groups, n, k, device=device, dtype=torch.float32).to(dtype)
+        offs = torch.tensor(lengths, device=device, dtype=torch.int32).cumsum(
+            0, dtype=torch.int32
+        )
+        return a, b.transpose(-2, -1), offs, lengths
+
+    def reference(self, a, b, lengths):
+        a, b = a.cpu().double(), b.cpu().double()
+        chunks = []
+        start = 0
+        for group, length in enumerate(lengths):
+            chunks.append(a[start:start + length] @ b[group])
+            start += length
+        return torch.cat(chunks)
+
+    @onlyCUDA
+    @dtypes(torch.bfloat16, torch.float16, torch.float8_e4m3fn)
+    @parametrize("shape", [(128, 128), (128, 144), (128, 192), (128, 256),
+                           (128, 384), (128, 640), (128, 1152), (128, 1408),
+                           (128, 3200), (48, 256), (80, 256), (96, 256),
+                           (160, 256), (48, 144)])
+    def test_triton_tails_and_canary(self, device, dtype, shape):
+        from torch._native.ops.grouped_mm.triton_kernels import grouped_mm_triton
+
+        self.check_device(device)
+        k, n = shape
+        a, b, offs, lengths = self.inputs(device, dtype, k, n)
+        active = a.size(0)
+        a = torch.cat([a, a.new_zeros(7, k)])
+        output_dtype = torch.float16 if dtype == torch.float16 else torch.bfloat16
+        storage = torch.full((active + 9, n + 256), 13, device=device, dtype=output_dtype)
+        out = storage[1:-1, :n]
+        reference = self.reference(a, b, lengths)
+        scales = {}
+        if dtype == torch.float8_e4m3fn:
+            sa = torch.rand(a.size(0), device=device) + 0.5
+            sb = torch.rand(b.size(0), n + 16, device=device)[:, :n] + 0.5
+            padded_sb = torch.empty(b.size(0), n + 16, device=device)
+            padded_sb[:, :n] = sb
+            sb = padded_sb[:, :n]
+            scales = {"scale_a": sa, "scale_b": sb, "fp8_native_dot": True}
+            per_row = torch.repeat_interleave(sb.cpu().double(), torch.tensor(lengths), dim=0)
+            reference *= sa[:active].cpu().double()[:, None] * per_row
+        self.assertIs(
+            grouped_mm_triton(a, b, offs, out=out, BLOCK_N=256, **scales), out
+        )
+        self.assertEqual(out[:active].cpu(), reference.to(output_dtype), atol=0.125, rtol=0.02)
+        self.assertEqual(storage[0], torch.full_like(storage[0], 13))
+        self.assertEqual(storage[-1], torch.full_like(storage[-1], 13))
+        self.assertEqual(storage[:, n:], torch.full_like(storage[:, n:], 13))
+        self.assertEqual(out[active:], torch.full_like(out[active:], 13))
+
+    @onlyCUDA
+    @dtypes(torch.bfloat16, torch.float8_e4m3fn)
+    def test_actual_device_rejection(self, device, dtype):
+        self.check_device(device)
+        a, b, offs, _ = self.inputs(device, dtype)
+        scaled = dtype == torch.float8_e4m3fn
+        tensors = [a, b, offs]
+        if scaled:
+            tensors += [torch.ones(a.size(0), device=device),
+                        torch.ones(b.size(0), b.size(2), device=device)]
+
+        def condition(values):
+            a, b, offs, *scales = values
+            if scaled:
+                return self.impl._scaled_grouped_mm_cond(a, b, *scales, offs=offs)
+            return self.impl._grouped_mm_cond(a, b, offs=offs)
+
+        self.assertTrue(condition(tensors))
+        devices = ["cpu"]
+        if torch.cuda.device_count() >= 2:
+            devices.append(f"cuda:{(a.get_device() + 1) % torch.cuda.device_count()}")
+        for target in devices:
+            for index, tensor in enumerate(tensors):
+                values = tensors.copy()
+                values[index] = tensor.to(target)
+                with patch.object(self.impl, "_is_ppu_sm89") as query:
+                    self.assertFalse(condition(values))
+                    query.assert_not_called()
+
+    @onlyCUDA
+    @dtypes(torch.bfloat16)
+    def test_eager_backward(self, device, dtype):
+        self.check_device(device)
+        a, b, offs, lengths = self.inputs(device, dtype)
+        a.requires_grad_()
+        b.requires_grad_()
+        grad = torch.randn(a.size(0), b.size(2), device=device, dtype=dtype)
+        from torch._native.ops.grouped_mm.triton_kernels import grouped_mm_triton
+
+        with patch("torch._native.ops.grouped_mm.triton_kernels.grouped_mm_triton",
+                   wraps=grouped_mm_triton) as launch:
+            actual = F.grouped_mm(a, b, offs=offs)
+            actual.backward(grad)
+            self.assertGreaterEqual(launch.call_count, 2)
+        a_ref = a.detach().cpu().double().requires_grad_()
+        b_ref = b.detach().cpu().double().requires_grad_()
+        expected = torch.cat([a_ref[:47] @ b_ref[1], a_ref[47:] @ b_ref[3]])
+        expected.backward(grad.cpu().double())
+        self.assertEqual(actual.cpu(), expected.detach().to(dtype), atol=0.125, rtol=0.02)
+        self.assertEqual(a.grad.cpu(), a_ref.grad.to(dtype), atol=0.125, rtol=0.02)
+        self.assertEqual(b.grad.cpu(), b_ref.grad.to(dtype), atol=0.125, rtol=0.02)
+
+    @onlyCUDA
+    @dtypes(torch.bfloat16)
+    def test_eager_skew_route(self, device, dtype):
+        from torch._native.ops.grouped_mm.triton_kernels import grouped_mm_triton
+        from torch._inductor.utils import is_big_gpu
+
+        self.check_device(device)
+        lengths = [16, 32, 48, 128, 256, 512, 1024, 2048]
+        a = torch.randn(4096, 1536, device=device, dtype=dtype) * 0.05
+        b = torch.randn(8, 4096, 1536, device=device, dtype=dtype).transpose(-2, -1)
+        b.mul_(0.05)
+        offs = torch.tensor(lengths, device=device, dtype=torch.int32).cumsum(
+            0, dtype=torch.int32
+        )
+        self.assertFalse(self.impl._grouped_mm_cond(a, b, offs))
+        is_big_gpu.cache_clear()
+        self.addCleanup(is_big_gpu.cache_clear)
+        self.assertTrue(is_big_gpu(torch.device(device)))
+        with (
+            patch("torch._native.ops.grouped_mm.triton_kernels.grouped_mm_triton",
+                  wraps=grouped_mm_triton) as launch,
+            torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CUDA]
+            ) as prof,
+        ):
+            actual = F.grouped_mm(a, b, offs=offs)
+            torch.cuda.synchronize(device)
+            launch.assert_not_called()
+        kernels = [event.name for event in prof.events()
+                   if event.device_type == torch.autograd.DeviceType.CUDA]
+        self.assertTrue(kernels)
+        self.assertFalse(any("ppu_gg_prepare_kernel" in name for name in kernels))
+        self.assertFalse(any("_gg_kernel" in name for name in kernels))
+        reference = self.reference(a, b, lengths).to(dtype)
+        self.assertEqual(actual[:sum(lengths)].cpu(), reference, atol=0.02, rtol=0.02)
+
+    def actlize(self, a, b, offs):
+        with patch.object(self.impl, "_is_ppu_sm89", return_value=False):
+            return F.grouped_mm(a, b, offs=offs)
+
+    @onlyCUDA
+    @dtypes(torch.bfloat16)
+    def test_actlize_streams(self, device, dtype):
+        self.check_device(device)
+        streams = [torch.cuda.Stream(device=device) for _ in range(2)]
+        inputs = [
+            self.inputs(device, dtype, k=1024, n=512, groups=g, rows_per_group=193)
+            for g in (3, 8)
+        ]
+        expected = [self.reference(a, b, lengths).to(device=device, dtype=dtype)
+                    for a, b, _, lengths in inputs]
+        for stream in streams:
+            stream.wait_stream(torch.cuda.current_stream(device))
+        results = []
+        for _ in range(20):
+            for stream, (a, b, offs, _) in zip(streams, inputs):
+                with torch.cuda.stream(stream):
+                    results.append(self.actlize(a, b, offs))
+        for stream in streams:
+            stream.synchronize()
+        for index, result in enumerate(results):
+            self.assertEqual(result, expected[index % 2], atol=0.125, rtol=0.02)
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+            self.actlize(*inputs[0][:3])
+        self.assertTrue(any("ppu_gg_prepare_kernel" in event.name for event in prof.events()))
+
+    @onlyCUDA
+    @dtypes(torch.bfloat16)
+    def test_actlize_graph(self, device, dtype):
+        self.check_device(device)
+        for groups in (2, 16, 3):
+            a, b, offs, lengths = self.inputs(device, dtype, groups=groups)
+            torch.cuda.synchronize(device)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                actual = self.actlize(a, b, offs)
+            for _ in range(3):
+                a.mul_(0.9)
+                graph.replay()
+                expected = self.reference(a, b, lengths).to(device=device, dtype=dtype)
+                self.assertEqual(actual, expected, atol=0.125, rtol=0.02)
+
+    @onlyCUDA
+    @dtypes(torch.bfloat16)
+    def test_actlize_multidevice(self, device, dtype):
+        self.check_device(device)
+        if torch.cuda.device_count() < 2:
+            self.skipTest("Requires two CUDA devices")
+        primary = torch.cuda.current_device()
+        other = (primary + 1) % torch.cuda.device_count()
+        inputs = [self.inputs(f"cuda:{index}", dtype, groups=3) for index in (primary, other)]
+        for _ in range(3):
+            for a, b, offs, lengths in inputs:
+                expected = self.reference(a, b, lengths).to(dtype)
+                for fn in (self.actlize, F.grouped_mm):
+                    actual = fn(a, b, offs=offs)
+                    self.assertEqual(torch.cuda.current_device(), primary)
+                    self.assertEqual(actual.cpu(), expected, atol=0.125, rtol=0.02)
+        a, b, offs, _ = inputs[0]
+        _, other_b, other_offs, _ = inputs[1]
+        self.assertFalse(self.impl._grouped_mm_cond(a, other_b, offs))
+        self.assertFalse(self.impl._grouped_mm_cond(a, b, other_offs))
+        self.assertFalse(self.impl._grouped_mm_cond(a.cpu(), b, offs))
+
+
 instantiate_parametrized_tests(TestGroupedMMIsolation)
+instantiate_parametrized_tests(TestGroupedMMAdmission)
+instantiate_device_type_tests(TestGroupedMMNative, globals(), only_for="cuda")
 instantiate_device_type_tests(TestGroupedMMPPU, globals(), only_for="cuda")
 instantiate_device_type_tests(TestGroupedMMCPU, globals(), only_for="cpu")
 

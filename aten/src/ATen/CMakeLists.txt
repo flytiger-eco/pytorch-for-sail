@@ -451,12 +451,48 @@ endif()
 # PPUToolchain.cmake; the resulting object is linked into torch_cuda.
 if(USE_PPU)
   set(PPU_SDK_ROOT "/usr/local/PPU_SDK" CACHE PATH "PPU SDK root")
+  set(_ppu_cutlass_root "${PROJECT_SOURCE_DIR}/third_party/cutlass")
+  find_package(Git REQUIRED)
+  execute_process(
+    COMMAND "${GIT_EXECUTABLE}" -C "${_ppu_cutlass_root}" rev-parse HEAD
+    OUTPUT_VARIABLE _ppu_cutlass_revision OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE _ppu_cutlass_git_result ERROR_QUIET)
+  if(_ppu_cutlass_git_result EQUAL 0 AND EXISTS "${_ppu_cutlass_root}/.git")
+    # Keep hgcc headers pristine and separate from nvcc's cudafy copy.
+    set(_ppu_actlize_root "${CMAKE_CURRENT_BINARY_DIR}/ppu_actlize/${_ppu_cutlass_revision}")
+    if(NOT EXISTS "${_ppu_actlize_root}/include/cutlass/half.h")
+      file(MAKE_DIRECTORY "${_ppu_actlize_root}")
+      execute_process(
+        COMMAND "${GIT_EXECUTABLE}" -C "${_ppu_cutlass_root}" archive
+                "--output=${_ppu_actlize_root}/headers.tar" HEAD include tools/util/include
+        RESULT_VARIABLE _ppu_archive_result)
+      if(NOT _ppu_archive_result EQUAL 0)
+        message(FATAL_ERROR "Cannot export pristine ACTLIZE headers for hgcc")
+      endif()
+      execute_process(
+        COMMAND "${CMAKE_COMMAND}" -E tar xf headers.tar
+        WORKING_DIRECTORY "${_ppu_actlize_root}"
+        RESULT_VARIABLE _ppu_extract_result)
+      if(NOT _ppu_extract_result EQUAL 0)
+        message(FATAL_ERROR "Cannot extract pristine ACTLIZE headers for hgcc")
+      endif()
+    endif()
+  else()
+    set(_ppu_actlize_root "${_ppu_cutlass_root}")
+  endif()
+  file(READ "${_ppu_actlize_root}/include/cutlass/half.h" _ppu_half_header)
+  if(NOT _ppu_half_header MATCHES "#include <hggc_fp16.h>")
+    message(FATAL_ERROR "hgcc grouped GEMM requires pristine ACTLIZE headers")
+  endif()
+  file(GLOB_RECURSE _ppu_actlize_headers CONFIGURE_DEPENDS
+       "${_ppu_actlize_root}/include/*" "${_ppu_actlize_root}/tools/util/include/*")
   set(_ppu_gg_src "${CMAKE_CURRENT_SOURCE_DIR}/native/cuda/ppu_opt_grouped_mm_kernels/PPUGroupedMM.cu")
   set(_ppu_gg_obj "${CMAKE_CURRENT_BINARY_DIR}/ppu_obj/PPUGroupedMM.o")
   file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/ppu_obj")
   add_custom_command(
     OUTPUT "${_ppu_gg_obj}"
     MAIN_DEPENDENCY "${_ppu_gg_src}"
+    DEPENDS ${_ppu_actlize_headers}
     COMMAND "${PPU_SDK_ROOT}/bin/hgcc"
             --forward-unknown-to-host-compiler --forward-unknown-to-host-linker
             -arch=ppu_15 -x hg
@@ -467,8 +503,8 @@ if(USE_PPU)
             -Xllvm -ppu-patch-fence-ppu=false -Xllvm -ppu-cg-to-kp1=true
             -Xllvm -ppu-fix-uninit=true
             --expt-relaxed-constexpr
-            "-I${PROJECT_SOURCE_DIR}/third_party/cutlass/include"
-            "-I${PROJECT_SOURCE_DIR}/third_party/cutlass/tools/util/include"
+            "-I${_ppu_actlize_root}/include"
+            "-I${_ppu_actlize_root}/tools/util/include"
             -c "${_ppu_gg_src}" -o "${_ppu_gg_obj}"
     COMMENT "[hgcc] PPUGroupedMM.cu (PPU0015 grouped GEMM bf16)"
     VERBATIM)
