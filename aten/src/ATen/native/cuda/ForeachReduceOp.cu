@@ -42,7 +42,7 @@ enum class NormType { L0, L1, L2, LInf };
 //
 // IF YOU USE THIS STRUCT, PLEASE ADD A ONE-OFF TEST IN test_foreach.py AS THIS
 // IS CURRENTLY ONLY TESTED FOR _foreach_norm.
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000 && !defined(USE_ROCM)
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000 && !defined(USE_ROCM) && !defined(USE_PPU)
 static constexpr size_t MAX_TENSORS_PER_KERNEL = 3200;
 #else
 static constexpr size_t MAX_TENSORS_PER_KERNEL = 400;
