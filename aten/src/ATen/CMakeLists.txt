@@ -434,11 +434,20 @@ if(USE_MEM_EFF_ATTENTION)
     set(mem_eff_attention_cuda_kernels_cu "")
   endif()
 
+  # PPU CUTLASS 3-style mem_eff_attention kernels (cutlass3/).
+  if(USE_PPU AND PPU_MEM_EFF_CUTLASS3)
+    file(GLOB ppu_mem_eff_cutlass3_cu CONFIGURE_DEPENDS
+      "native/transformers/cuda/mem_eff_attention/cutlass3/*.cu")
+    list(APPEND PPU_MEM_EFF_CUTLASS3_CU_SOURCES ${ppu_mem_eff_cutlass3_cu})
+    message(STATUS "PPU mem_eff_attention cutlass3 sources: ${ppu_mem_eff_cutlass3_cu}")
+  endif()
+
   list(APPEND native_transformers_cuda_cu ${mem_eff_attention_cuda_cu})
   list(APPEND native_transformers_cuda_cu ${mem_eff_attention_cuda_kernels_cu})
+  list(APPEND native_transformers_cuda_cu ${PPU_MEM_EFF_CUTLASS3_CU_SOURCES})
   list(APPEND native_transformers_cuda_cpp ${mem_eff_attention_cuda_cpp})
   list(APPEND MEM_EFF_ATTENTION_CUDA_SOURCES ${native_transformers_cuda_cu} ${mem_eff_attention_cuda_cu} ${mem_eff_attention_cuda_kernels_cu})
-  list(APPEND PPU_MEM_EFF_ATTENTION_CUDA_SOURCES ${mem_eff_attention_cuda_cu} ${mem_eff_attention_cuda_kernels_cu})
+  list(APPEND PPU_MEM_EFF_ATTENTION_CUDA_SOURCES ${mem_eff_attention_cuda_cu} ${mem_eff_attention_cuda_kernels_cu} ${PPU_MEM_EFF_CUTLASS3_CU_SOURCES})
   list(APPEND ATen_ATTENTION_KERNEL_SRCS ${mem_eff_attention_cuda_kernels_cu})
 endif()
 
@@ -1228,4 +1237,5 @@ set(ATen_HIP_DEPENDENCY_LIBS ${ATen_HIP_DEPENDENCY_LIBS} PARENT_SCOPE)
 set(FLASH_ATTENTION_CUDA_SOURCES ${FLASH_ATTENTION_CUDA_SOURCES} PARENT_SCOPE)
 set(MEM_EFF_ATTENTION_CUDA_SOURCES ${MEM_EFF_ATTENTION_CUDA_SOURCES} PARENT_SCOPE)
 set(PPU_MEM_EFF_ATTENTION_CUDA_SOURCES ${PPU_MEM_EFF_ATTENTION_CUDA_SOURCES} PARENT_SCOPE)
+set(PPU_MEM_EFF_CUTLASS3_CU_SOURCES ${PPU_MEM_EFF_CUTLASS3_CU_SOURCES} PARENT_SCOPE)
 set(ATen_ATTENTION_KERNEL_SRCS ${ATen_ATTENTION_KERNEL_SRCS} PARENT_SCOPE)

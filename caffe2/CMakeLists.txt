@@ -558,6 +558,13 @@ if(USE_PPU)
   list(REMOVE_ITEM PPU_FA_KERNELS ${PPU_HDIM224_KERNELS})
   set_source_files_properties(${PPU_FA_KERNELS} PROPERTIES COMPILE_FLAGS ${PPU_OPTION})
   set_source_files_properties(${PPU_MEM_EFF_ATTENTION_CUDA_SOURCES} PROPERTIES COMPILE_FLAGS "--use_fast_math")
+  if(PPU_MEM_EFF_CUTLASS3)
+    # Per-source macro (must not be a global compile definition).
+    set_property(SOURCE
+      ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/transformers/cuda/mem_eff_attention/mem_eff_api.cu
+      ${PPU_MEM_EFF_CUTLASS3_CU_SOURCES}
+      APPEND PROPERTY COMPILE_DEFINITIONS PPU_MEM_EFF_CUTLASS3=1)
+  endif()
   message(STATUS "PPU_MEM_EFF_ATTENTION_CUDA_SOURCES: ${PPU_MEM_EFF_ATTENTION_CUDA_SOURCES}")
 endif()
 
