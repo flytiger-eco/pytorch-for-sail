@@ -71,8 +71,10 @@ def _gg_kernel(
         rm = m_start + pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
         rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         rk = tl.arange(0, BLOCK_K)
-        a_ptrs = a_ptr + rm[:, None] * stride_am + rk[None, :] * stride_ak
-        b_ptrs = b_ptr + g_sel * stride_bg + rk[:, None] * stride_bk + rn[None, :] * stride_bn
+        g64 = g_sel.to(tl.int64)
+        rm64 = rm.to(tl.int64)
+        a_ptrs = a_ptr + rm64[:, None] * stride_am + rk[None, :] * stride_ak
+        b_ptrs = b_ptr + g64 * stride_bg + rk[:, None] * stride_bk + rn[None, :] * stride_bn
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
         m_mask = rm[:, None] < m_end
         n_mask = rn < N
@@ -100,14 +102,14 @@ def _gg_kernel(
             a_ptrs += BLOCK_K * stride_ak
             b_ptrs += BLOCK_K * stride_bk
         if IS_FP8:
-            sa = tl.load(sa_ptr + rm, mask=rm < m_end, other=0.0)
+            sa = tl.load(sa_ptr + rm64, mask=rm < m_end, other=0.0)
             if EVEN_N:
-                sb = tl.load(sb_ptr + g_sel * stride_sbg + rn)
+                sb = tl.load(sb_ptr + g64 * stride_sbg + rn)
             else:
-                sb = tl.load(sb_ptr + g_sel * stride_sbg + rn, mask=n_mask, other=0.0)
+                sb = tl.load(sb_ptr + g64 * stride_sbg + rn, mask=n_mask, other=0.0)
             acc = acc * sa[:, None] * sb[None, :]
         c = acc.to(c_ptr.dtype.element_ty)
-        c_ptrs = c_ptr + rm[:, None] * stride_cm + rn[None, :] * stride_cn
+        c_ptrs = c_ptr + rm64[:, None] * stride_cm + rn[None, :] * stride_cn
         if EVEN_N:
             tl.store(c_ptrs, c, mask=m_mask)
         else:
