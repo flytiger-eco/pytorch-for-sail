@@ -1112,6 +1112,22 @@ elseif(USE_CUDA)
   if(USE_MEM_EFF_ATTENTION)
     target_compile_definitions(torch_cuda PRIVATE USE_MEM_EFF_ATTENTION)
   endif()
+  # PPU actlize 1.0.0: compile-macro switches for content that depends on the
+  # CUTLASS 2.x TensorOp API stripped from third_party/cutlass @ v1.0.0.
+  if(PPU_ACTLIZE100_DISABLE_MEM_EFF_ATTENTION)
+    target_compile_definitions(torch_cuda PRIVATE PPU_ACTLIZE100_DISABLE_MEM_EFF_ATTENTION)
+  endif()
+  if(PPU_ACTLIZE100_DISABLE_SPARSE_SEMI_STRUCTURED)
+    target_compile_definitions(torch_cuda PRIVATE PPU_ACTLIZE100_DISABLE_SPARSE_SEMI_STRUCTURED)
+  endif()
+  if(PPU_ACTLIZE100_DISABLE_CUTLASS_EXTENSIONS)
+    target_compile_definitions(torch_cuda PRIVATE PPU_ACTLIZE100_DISABLE_CUTLASS_EXTENSIONS)
+  endif()
+  if(PPU_ACTLIZE100_DISABLE_CUTLASS_GROUPED_GEMM)
+    # Scoped to the single TU that instantiates cutlass grouped GEMM templates.
+    set_property(SOURCE ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/nested/cuda/NestedTensorMatmul.cu
+      APPEND PROPERTY COMPILE_DEFINITIONS PPU_ACTLIZE100_DISABLE_CUTLASS_GROUPED_GEMM)
+  endif()
   if(BUILD_LAZY_CUDA_LINALG)
     add_library(torch_cuda_linalg ${ATen_CUDA_LINALG_SRCS})
     target_compile_definitions(torch_cuda_linalg PRIVATE USE_CUDA BUILD_LAZY_CUDA_LINALG)
