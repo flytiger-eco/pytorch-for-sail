@@ -2363,6 +2363,38 @@ class TestTEFuser(JitTestCase):
             fusion_groups = self.findFusionGroups(trace.graph_for(x))
             self.assertEqual(len(fusion_groups), 0)
 
+    @unittest.skipIf(not RUN_CUDA, "fuser requires CUDA")
+    def test_cat_empty_tensors_preserve_dtype(self):
+        dtypes = [
+            torch.float32,
+            torch.float64,
+            torch.float16,
+            torch.int64,
+            torch.int16,
+            torch.int8,
+            torch.bool,
+        ]
+        if torch.cuda.is_bf16_supported():
+            dtypes.append(torch.bfloat16)
+
+        for dtype in dtypes:
+            if dtype == torch.bool:
+                def fn(a, b):
+                    return torch.cat([a, b, a & b], dim=-1)
+            else:
+                def fn(a, b):
+                    return torch.cat([a, b, a + b], dim=-1)
+
+            for shape in ((2, 0, 4), (2, 4, 0)):
+                scripted = torch.jit.script(fn)
+                a = torch.empty(shape, dtype=dtype, device="cuda")
+                b = torch.empty(shape, dtype=dtype, device="cuda")
+                for _ in range(3):
+                    out = scripted(a, b)
+                    self.assertEqual(out.dtype, dtype)
+                    self.assertEqual(out.shape, (shape[0], shape[1], shape[2] * 3))
+                self.assertAllFused(scripted.graph_for(a, b))
+
     def test_adaptive_avg_pool2d(self):
         # TODO: once the adaptive_avg_pool2d is available in OpInfo DB, this
         # test should be moved there
