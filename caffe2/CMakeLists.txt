@@ -577,6 +577,9 @@ if(USE_PPU)
   if(USE_MEM_EFF_ATTENTION)
     set_source_files_properties(${PPU_MEM_EFF_ATTENTION_CUDA_SOURCES} PROPERTIES COMPILE_FLAGS "--use_fast_math")
     if(PPU_MEM_EFF_CUTLASS3)
+      # CUTLASS3 mem_eff_attention TUs instantiate PPU0010/PPU0015 MMA and AIU
+      # copy atoms, so they need the same PPU flags as the FA kernels.
+      set_source_files_properties(${PPU_MEM_EFF_CUTLASS3_CU_SOURCES} PROPERTIES COMPILE_FLAGS ${PPU_OPTION})
       # Per-source macro (must not be a global compile definition).
       set_property(SOURCE
         ${PROJECT_SOURCE_DIR}/aten/src/ATen/native/transformers/cuda/mem_eff_attention/mem_eff_api.cu
