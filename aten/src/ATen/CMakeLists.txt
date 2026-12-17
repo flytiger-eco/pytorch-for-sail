@@ -161,8 +161,21 @@ file(GLOB native_cpu_h CONFIGURE_DEPENDS "native/cpu/*.h")
 file(GLOB native_utils_h CONFIGURE_DEPENDS "native/utils/*.h")
 
 file(GLOB native_cuda_cu CONFIGURE_DEPENDS "native/cuda/*.cu")
+if(USE_PPU)
+  file(GLOB ppu_index_add_cuda_cu CONFIGURE_DEPENDS "native/cuda/ppu_opt_index_add_kernels/*.cu")
+  file(GLOB ppu_scatter_add_cuda_cu CONFIGURE_DEPENDS "native/cuda/ppu_opt_scatter_add_kernels/*.cu")
+  file(GLOB ppu_chunk_cat_cuda_cu CONFIGURE_DEPENDS "native/cuda/ppu_opt_chunk_cat_kernels/*.cu")
+  list(APPEND native_cuda_cu ${ppu_index_add_cuda_cu} ${ppu_scatter_add_cuda_cu} ${ppu_chunk_cat_cuda_cu})
+endif()
 file(GLOB native_cuda_cpp CONFIGURE_DEPENDS "native/cuda/*.cpp")
-file(GLOB native_cuda_h CONFIGURE_DEPENDS "native/cuda/*.h" "native/cuda/*.cuh")
+if(USE_PPU)
+  # Host admission wrapper for the hgcc-compiled grouped GEMM device object.
+  # The .cu in this dir is deliberately NOT globbed (hgcc custom command below).
+  file(GLOB ppu_grouped_mm_cuda_cpp CONFIGURE_DEPENDS "native/cuda/ppu_opt_grouped_mm_kernels/*.cpp")
+  list(APPEND native_cuda_cpp ${ppu_grouped_mm_cuda_cpp})
+endif()
+file(GLOB native_cuda_h CONFIGURE_DEPENDS "native/cuda/*.h" "native/cuda/*.cuh" "native/cuda/ppu_opt_index_add_kernels/*.h" "native/cuda/ppu_opt_scatter_add_kernels/*.h"
+     "native/cuda/ppu_opt_chunk_cat_kernels/*.h" "native/cuda/ppu_opt_grouped_mm_kernels/*.h")
 file(GLOB native_cuda_linalg_cpp CONFIGURE_DEPENDS "native/cuda/linalg/*.cpp")
 file(GLOB native_hip_h CONFIGURE_DEPENDS "native/hip/*.h" "native/hip/*.cuh" "native/hip/bgemm_kernels/*.h")
 file(GLOB native_cudnn_cpp CONFIGURE_DEPENDS "native/cudnn/*.cpp")
@@ -430,6 +443,82 @@ if(USE_PPU)
   if(USE_MEM_EFF_ATTENTION AND DEFINED XFORMERS_PPU_INCLUDE_DIRS)
     list(APPEND ATen_CUDA_INCLUDE ${XFORMERS_PPU_INCLUDE_DIRS})
   endif()
+endif()
+
+# PPU0015 grouped GEMM (bf16): actlize device code must be compiled by hgcc
+# (the nvcc wrapper cannot compile include/ppu headers against the hggc
+# runtime). Recipe mirrors third_party/flash-attention/csrc/actlize/cmake/
+# PPUToolchain.cmake; the resulting object is linked into torch_cuda.
+if(USE_PPU)
+  set(PPU_SDK_ROOT "/usr/local/PPU_SDK" CACHE PATH "PPU SDK root")
+  set(_ppu_cutlass_root "${PROJECT_SOURCE_DIR}/third_party/cutlass")
+  find_package(Git REQUIRED)
+  execute_process(
+    COMMAND "${GIT_EXECUTABLE}" -C "${_ppu_cutlass_root}" rev-parse HEAD
+    OUTPUT_VARIABLE _ppu_cutlass_revision OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE _ppu_cutlass_git_result ERROR_QUIET)
+  if(_ppu_cutlass_git_result EQUAL 0 AND EXISTS "${_ppu_cutlass_root}/.git")
+    # Keep hgcc headers pristine and separate from nvcc's cudafy copy.
+    set(_ppu_actlize_root "${CMAKE_CURRENT_BINARY_DIR}/ppu_actlize/${_ppu_cutlass_revision}")
+    if(NOT EXISTS "${_ppu_actlize_root}/include/cutlass/half.h")
+      file(MAKE_DIRECTORY "${_ppu_actlize_root}")
+      execute_process(
+        COMMAND "${GIT_EXECUTABLE}" -C "${_ppu_cutlass_root}" archive
+                "--output=${_ppu_actlize_root}/headers.tar" HEAD include tools/util/include
+        RESULT_VARIABLE _ppu_archive_result)
+      if(NOT _ppu_archive_result EQUAL 0)
+        message(FATAL_ERROR "Cannot export pristine ACTLIZE headers for hgcc")
+      endif()
+      execute_process(
+        COMMAND "${CMAKE_COMMAND}" -E tar xf headers.tar
+        WORKING_DIRECTORY "${_ppu_actlize_root}"
+        RESULT_VARIABLE _ppu_extract_result)
+      if(NOT _ppu_extract_result EQUAL 0)
+        message(FATAL_ERROR "Cannot extract pristine ACTLIZE headers for hgcc")
+      endif()
+    endif()
+  else()
+    set(_ppu_actlize_root "${_ppu_cutlass_root}")
+  endif()
+  file(READ "${_ppu_actlize_root}/include/cutlass/half.h" _ppu_half_header)
+  if(NOT _ppu_half_header MATCHES "#include <hggc_fp16.h>")
+    message(FATAL_ERROR "hgcc grouped GEMM requires pristine ACTLIZE headers")
+  endif()
+  file(GLOB_RECURSE _ppu_actlize_headers CONFIGURE_DEPENDS
+       "${_ppu_actlize_root}/include/*" "${_ppu_actlize_root}/tools/util/include/*")
+  set(_ppu_gg_src "${CMAKE_CURRENT_SOURCE_DIR}/native/cuda/ppu_opt_grouped_mm_kernels/PPUGroupedMM.cu")
+  set(_ppu_gg_obj "${CMAKE_CURRENT_BINARY_DIR}/ppu_obj/PPUGroupedMM.o")
+  file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/ppu_obj")
+  add_custom_command(
+    OUTPUT "${_ppu_gg_obj}"
+    MAIN_DEPENDENCY "${_ppu_gg_src}"
+    DEPENDS ${_ppu_actlize_headers}
+    COMMAND "${PPU_SDK_ROOT}/bin/hgcc"
+            --forward-unknown-to-host-compiler --forward-unknown-to-host-linker
+            -arch=ppu_15 -x hg
+            -DSWITCH_TO_HGGCRT -DUSE_CLANG -DCUTLASS_VERSIONS_GENERATED
+            -std=c++17 -O3 -fPIC
+            -Xcompiler -ftemplate-depth=8192
+            -Xllvm -wno-loop-miss-transform -Xllvm -ppu-simt-branch=false
+            -Xllvm -ppu-patch-fence-ppu=false -Xllvm -ppu-cg-to-kp1=true
+            -Xllvm -ppu-fix-uninit=true
+            --expt-relaxed-constexpr
+            "-I${_ppu_actlize_root}/include"
+            "-I${_ppu_actlize_root}/tools/util/include"
+            -c "${_ppu_gg_src}" -o "${_ppu_gg_obj}"
+    COMMENT "[hgcc] PPUGroupedMM.cu (PPU0015 grouped GEMM bf16)"
+    VERBATIM)
+  # Wrap the hgcc object in a static archive: custom-command OUTPUT rules are
+  # only visible in this directory scope, while torch_cuda lives in caffe2/.
+  # A real target propagates across directories via ATen_CUDA_DEPENDENCY_LIBS.
+  add_library(ppu_grouped_mm STATIC "${_ppu_gg_obj}")
+  set_target_properties(ppu_grouped_mm PROPERTIES LINKER_LANGUAGE CXX)
+  list(APPEND ATen_CUDA_DEPENDENCY_LIBS
+      ppu_grouped_mm
+      "${PPU_SDK_ROOT}/lib/libhg_wrapper.so"
+      "${PPU_SDK_ROOT}/lib/libhggc_wrapper.so"
+      "${PPU_SDK_ROOT}/lib/libhggcrt1.so"
+      "${PPU_SDK_ROOT}/lib/libhggc.so")
 endif()
 
 # PPU: Link xformers shared library to ATen CUDA
