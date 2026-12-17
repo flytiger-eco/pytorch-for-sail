@@ -20,10 +20,11 @@
 // PPU actlize 1.0.0: the grouped GEMM instantiations below use
 // cutlass::arch::Sm80 and cutlass::arch::OpClassTensorOp, neither of which
 // exists in third_party/cutlass @ v1.0.0 (arch tags are PPU0010/PPU0015 and
-// the threadblock DefaultMma only supports OpClassSimt). Disabling
-// build_grouped_gemm keeps bmm_nested_cuda on its per-tensor mm_out fallback.
+// the threadblock DefaultMma only supports OpClassSimt). On PPU (USE_PPU)
+// build_grouped_gemm stays disabled so bmm_nested_cuda uses its per-tensor
+// mm_out fallback.
 #if !defined(USE_ROCM) && !defined(_WIN32) && defined(CUDA_VERSION) && \
-    !defined(PPU_ACTLIZE100_DISABLE_CUTLASS_GROUPED_GEMM)
+    !defined(USE_PPU)
 #define build_grouped_gemm
 #endif
 

@@ -31,14 +31,14 @@
 // PPU actlize 1.0.0: the PyTorchMemEffAttention kernels below build on the
 // CUTLASS 2.x TensorOp warp/threadblock API (cutlass/gemm/warp/
 // mma_tensor_op*.h, default_mma_core_ppu0010.h, ...) that was removed from
-// third_party/cutlass @ v1.0.0. The 47 generated kernel TUs are dropped in
-// aten/src/ATen/CMakeLists.txt and, with PPU_ACTLIZE100_DISABLE_MEM_EFF_ATTENTION
-// defined, this TU compiles to stubs that fail at runtime instead.
+// third_party/cutlass @ v1.0.0. On PPU (USE_PPU) the 47 generated kernel TUs
+// are dropped in aten/src/ATen/CMakeLists.txt and replaced by the CUTLASS
+// 3-style cutlass3/ kernels when PPU_MEM_EFF_CUTLASS3 is enabled.
 #if defined(PPU_MEM_EFF_CUTLASS3)
 // PPU CUTLASS 3-style mem_eff_attention (PPU0010 atom, see cutlass3/).
 #include <ATen/native/transformers/cuda/mem_eff_attention/cutlass3/fmha_api.h>
 #include <c10/cuda/CUDAException.h>
-#elif !defined(PPU_ACTLIZE100_DISABLE_MEM_EFF_ATTENTION)
+#elif !defined(USE_PPU)
 // cutlass related include
 // moved from attention_forward.cu
 #include <ATen/native/transformers/cuda/mem_eff_attention/kernel_forward.h>
@@ -56,9 +56,9 @@ namespace at {
 
 namespace native {
 #if defined(PPU_MEM_EFF_CUTLASS3)
-// PPU CUTLASS 3-style implementation (cutlass3/). The old CUTLASS 2-based
-// kernels remain disabled under PPU_ACTLIZE100_DISABLE_MEM_EFF_ATTENTION;
-// this branch replaces the two origin entry points with the new kernels.
+// PPU CUTLASS 3-style implementation (cutlass3/). On PPU the old CUTLASS
+// 2-based kernels are unavailable; this branch replaces the two origin entry
+// points with the new kernels.
 #ifndef CHECK_NOSPARSE_CONTIGUOUS_CUDA
 #define CHECK_NOSPARSE_CONTIGUOUS_CUDA(TENSOR)                            \
   TORCH_CHECK(TENSOR.is_cuda(), #TENSOR " must be a CUDA tensor");     \
@@ -802,7 +802,7 @@ mem_efficient_attention_backward_cutlass_origin(
       std::move(grad_q), std::move(grad_k), std::move(grad_v),
       std::move(grad_bias));
 }
-#elif !defined(PPU_ACTLIZE100_DISABLE_MEM_EFF_ATTENTION)
+#elif !defined(USE_PPU)
 // namespace {
 
 /*
@@ -1973,8 +1973,8 @@ efficient_attention_forward_cutlass_origin(
   TORCH_CHECK_NOT_IMPLEMENTED(
       false,
       "efficient_attention_forward_cutlass_origin: disabled in this build "
-      "(PPU_ACTLIZE100_DISABLE_MEM_EFF_ATTENTION): the CUTLASS-based "
-      "mem_eff_attention kernels are not available with actlize 1.0.0");
+      "(PPU_MEM_EFF_CUTLASS3 is not enabled): the CUTLASS-based "
+      "mem_eff_attention kernels are not available on PPU");
   return {};
 }
 
@@ -2003,8 +2003,8 @@ mem_efficient_attention_backward_cutlass_origin(
   TORCH_CHECK_NOT_IMPLEMENTED(
       false,
       "mem_efficient_attention_backward_cutlass_origin: disabled in this build "
-      "(PPU_ACTLIZE100_DISABLE_MEM_EFF_ATTENTION): the CUTLASS-based "
-      "mem_eff_attention kernels are not available with actlize 1.0.0");
+      "(PPU_MEM_EFF_CUTLASS3 is not enabled): the CUTLASS-based "
+      "mem_eff_attention kernels are not available on PPU");
   return {};
 }
 #endif
