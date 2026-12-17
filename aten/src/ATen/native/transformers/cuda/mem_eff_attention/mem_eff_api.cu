@@ -222,6 +222,10 @@ efficient_attention_forward_cutlass_origin(
         "efficient_attention_forward_cutlass_origin (cutlass3): seqlen_k must "
         "have one entry per batch (expected ", num_batches, ", got ",
         sk.size(0), ")");
+    TORCH_CHECK(
+        is_varlen,
+        "efficient_attention_forward_cutlass_origin (cutlass3): seqlen_k is "
+        "only supported with cu_seqlens_q/cu_seqlens_k (varlen) inputs");
   }
 
   at::cuda::CUDAGuard device_guard(query.device());
@@ -592,6 +596,10 @@ mem_efficient_attention_backward_cutlass_origin(
         "mem_efficient_attention_backward_cutlass_origin (cutlass3): seqlen_k "
         "must have one entry per batch (expected ", num_batches, ", got ",
         sk.size(0), ")");
+    TORCH_CHECK(
+        is_varlen,
+        "mem_efficient_attention_backward_cutlass_origin (cutlass3): seqlen_k "
+        "is only supported with cu_seqlens_q/cu_seqlens_k (varlen) inputs");
   }
 
   at::cuda::CUDAGuard device_guard(query.device());
@@ -639,10 +647,10 @@ mem_efficient_attention_backward_cutlass_origin(
         "have the same sequence length: got ", query.size(1),
         " query tokens and ", key.size(1), " key/value tokens");
     TORCH_CHECK(
-        query.size(3) == key.size(3),
+        query.size(3) == key.size(3) && query.size(3) == value.size(3),
         "`shared_storage_dqdkdv` is only supported when Q/K/V "
         "have the same embed dim: got ", query.size(3),
-        " for Q, and ", key.size(3), " for K");
+        " for Q, ", key.size(3), " for K, and ", value.size(3), " for V");
     at::Tensor chunk = at::empty({B, M, 3, nH, K}, query.options());
     grad_q = chunk.select(2, 0);
     grad_k = chunk.select(2, 1);
