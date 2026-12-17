@@ -239,17 +239,18 @@ struct FmhaFwdTraits {
 // (non-AIU path, SdP/dKV/dQ swapAB all false). kStages controls double
 // buffering of the streamed operands (K/V in dQ, Q/dO in dKV).
 template <typename Element_, int kHeadDim_, int kBlockM_ = 64, int kBlockN_ = 64,
-          int kNWarps_ = 4, int kStages_ = 1>
+          int kNWarps_ = 4, int kStages_ = 1, int kHeadDimV_ = kHeadDim_>
 struct FmhaBwdTraits {
   using Element = Element_;
   static constexpr int kHeadDim = kHeadDim_;
-  static constexpr int kHeadDimV = kHeadDim_;
+  static constexpr int kHeadDimV = kHeadDimV_;
   static constexpr int kBlockM = kBlockM_;
   static constexpr int kBlockN = kBlockN_;
   static constexpr int kNWarps = kNWarps_;
   static constexpr int kStages = kStages_;
 
   using TileShape_MNK = Shape<Int<kBlockM>, Int<kBlockN>, Int<kHeadDim>>;
+  using TileShape_MNKV = Shape<Int<kBlockM>, Int<kBlockN>, Int<kHeadDimV>>;
 
   using MMA_Atom_Arch = std::conditional_t<
       std::is_same_v<Element, float>,
@@ -282,23 +283,27 @@ struct FmhaBwdTraits {
 
   using SmemLayoutQ = decltype(tile_to_shape(SmemLayoutAtomQKV{},
       make_shape(Int<kBlockM>{}, Int<kHeadDim>{})));
-  using SmemLayoutdO = SmemLayoutQ;
+  using SmemLayoutdO = decltype(tile_to_shape(SmemLayoutAtomQKV{},
+      make_shape(Int<kBlockM>{}, Int<kHeadDimV>{})));
   using SmemLayoutK = decltype(tile_to_shape(SmemLayoutAtomQKV{},
       make_shape(Int<kBlockN>{}, Int<kHeadDim>{})));
-  using SmemLayoutV = SmemLayoutK;
+  using SmemLayoutV = decltype(tile_to_shape(SmemLayoutAtomQKV{},
+      make_shape(Int<kBlockN>{}, Int<kHeadDimV>{})));
   using SmemLayoutQStaged = decltype(tile_to_shape(SmemLayoutAtomQKV{},
       make_shape(Int<kBlockM>{}, Int<kHeadDim>{}, Int<kStages>{})));
-  using SmemLayoutdOStaged = SmemLayoutQStaged;
+  using SmemLayoutdOStaged = decltype(tile_to_shape(SmemLayoutAtomQKV{},
+      make_shape(Int<kBlockM>{}, Int<kHeadDimV>{}, Int<kStages>{})));
   using SmemLayoutKStaged = decltype(tile_to_shape(SmemLayoutAtomQKV{},
       make_shape(Int<kBlockN>{}, Int<kHeadDim>{}, Int<kStages>{})));
-  using SmemLayoutVStaged = SmemLayoutKStaged;
+  using SmemLayoutVStaged = decltype(tile_to_shape(SmemLayoutAtomQKV{},
+      make_shape(Int<kBlockN>{}, Int<kHeadDimV>{}, Int<kStages>{})));
 
   // Transposed views (same physical storage as the non-transposed layouts).
   using SmemLayoutQt = decltype(composition(SmemLayoutQ{},
       make_layout(make_shape(Int<kHeadDim>{}, Int<kBlockM>{}),
                   make_stride(Int<kBlockM>{}, _1{}))));
   using SmemLayoutdOt = decltype(composition(SmemLayoutdO{},
-      make_layout(make_shape(Int<kHeadDim>{}, Int<kBlockM>{}),
+      make_layout(make_shape(Int<kHeadDimV>{}, Int<kBlockM>{}),
                   make_stride(Int<kBlockM>{}, _1{}))));
   using SmemLayoutKt = decltype(composition(SmemLayoutK{},
       make_layout(make_shape(Int<kHeadDim>{}, Int<kBlockN>{}),
@@ -306,7 +311,9 @@ struct FmhaBwdTraits {
   using SmemLayoutQtStaged = decltype(composition(SmemLayoutQStaged{},
       make_layout(make_shape(Int<kHeadDim>{}, Int<kBlockM>{}, Int<kStages>{}),
                   make_stride(Int<kBlockM>{}, _1{}, Int<kBlockM * kHeadDim>{}))));
-  using SmemLayoutdOtStaged = SmemLayoutQtStaged;
+  using SmemLayoutdOtStaged = decltype(composition(SmemLayoutdOStaged{},
+      make_layout(make_shape(Int<kHeadDimV>{}, Int<kBlockM>{}, Int<kStages>{}),
+                  make_stride(Int<kBlockM>{}, _1{}, Int<kBlockM * kHeadDimV>{}))));
   using SmemLayoutKtStaged = decltype(composition(SmemLayoutKStaged{},
       make_layout(make_shape(Int<kHeadDim>{}, Int<kBlockN>{}, Int<kStages>{}),
                   make_stride(Int<kBlockN>{}, _1{}, Int<kBlockN * kHeadDim>{}))));
