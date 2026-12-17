@@ -33,12 +33,12 @@
 // mma_tensor_op*.h, default_mma_core_ppu0010.h, ...) that was removed from
 // third_party/cutlass @ v1.0.0. On PPU (USE_PPU) the 47 generated kernel TUs
 // are dropped in aten/src/ATen/CMakeLists.txt and replaced by the CUTLASS
-// 3-style cutlass3/ kernels when PPU_MEM_EFF_CUTLASS3 is enabled.
-#if defined(PPU_MEM_EFF_CUTLASS3)
+// 3-style cutlass3/ kernels.
+#if defined(USE_PPU)
 // PPU CUTLASS 3-style mem_eff_attention (PPU0010 atom, see cutlass3/).
 #include <ATen/native/transformers/cuda/mem_eff_attention/cutlass3/fmha_api.h>
 #include <c10/cuda/CUDAException.h>
-#elif !defined(USE_PPU)
+#else
 // cutlass related include
 // moved from attention_forward.cu
 #include <ATen/native/transformers/cuda/mem_eff_attention/kernel_forward.h>
@@ -55,7 +55,7 @@
 namespace at {
 
 namespace native {
-#if defined(PPU_MEM_EFF_CUTLASS3)
+#if defined(USE_PPU)
 // PPU CUTLASS 3-style implementation (cutlass3/). On PPU the old CUTLASS
 // 2-based kernels are unavailable; this branch replaces the two origin entry
 // points with the new kernels.
@@ -870,7 +870,7 @@ mem_efficient_attention_backward_cutlass_origin(
       std::move(grad_q), std::move(grad_k), std::move(grad_v),
       std::move(grad_bias));
 }
-#elif !defined(USE_PPU)
+#else
 // namespace {
 
 /*
@@ -2026,63 +2026,6 @@ mem_efficient_attention_backward_cutlass_origin(
   AT_CUDA_CHECK(cudaGetLastError());
 #endif // USE_ROCM
   return std::make_tuple(std::move(grad_q), std::move(grad_k), std::move(grad_v), std::move(grad_bias));
-}
-#else
-// PPU actlize 1.0.0 stubs: keep the entry points linkable and fail loudly when
-// a caller reaches the cutlass memory-efficient attention path.
-std::tuple<Tensor, Tensor, Tensor, Tensor, c10::SymInt, c10::SymInt>
-efficient_attention_forward_cutlass_origin(
-    const at::Tensor& query,
-    const at::Tensor& key,
-    const at::Tensor& value,
-    const std::optional<at::Tensor>& bias,
-    const std::optional<at::Tensor>& seqstart_q,
-    const std::optional<at::Tensor>& seqstart_k,
-    const std::optional<int64_t> max_seqlen_q_,
-    const std::optional<int64_t> max_seqlen_k_,
-    double dropout_p,
-    int64_t custom_mask_type,
-    bool compute_logsumexp,
-    std::optional<double> scale,
-    const std::optional<at::Tensor>& seqlen_k,
-    const std::optional<int64_t> window_size) {
-  TORCH_CHECK_NOT_IMPLEMENTED(
-      false,
-      "efficient_attention_forward_cutlass_origin: disabled in this build "
-      "(PPU_MEM_EFF_CUTLASS3 is not enabled): the CUTLASS-based "
-      "mem_eff_attention kernels are not available on PPU");
-  return {};
-}
-
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-mem_efficient_attention_backward_cutlass_origin(
-    const at::Tensor& grad_out_,
-    const at::Tensor& query,
-    const at::Tensor& key,
-    const at::Tensor& value,
-    const std::optional<at::Tensor>& kernel_bias,
-    const at::Tensor& out,
-    const std::optional<at::Tensor>& cu_seqlens_q_dummy,
-    const std::optional<at::Tensor>& cu_seqlens_k_dummy,
-    int64_t max_seqlen_q,
-    int64_t max_seqlen_k,
-    const at::Tensor& logsumexp,
-    double dropout_p,
-    const at::Tensor& philox_seed,
-    const at::Tensor& philox_offset,
-    int64_t custom_mask_type,
-    const bool bias_requires_grad,
-    const std::optional<double> scale,
-    std::optional<int64_t> num_splits_key,
-    const std::optional<int64_t> window_size,
-    const bool shared_storage_dqdkdv,
-    const std::optional<at::Tensor>& seqlen_k) {
-  TORCH_CHECK_NOT_IMPLEMENTED(
-      false,
-      "mem_efficient_attention_backward_cutlass_origin: disabled in this build "
-      "(PPU_MEM_EFF_CUTLASS3 is not enabled): the CUTLASS-based "
-      "mem_eff_attention kernels are not available on PPU");
-  return {};
 }
 #endif
 }   //namespace native
