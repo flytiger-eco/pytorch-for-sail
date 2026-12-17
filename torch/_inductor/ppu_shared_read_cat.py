@@ -105,6 +105,33 @@ def _cat_terminal_cast(node: torch.fx.Node) -> torch.fx.Node | None:
     return user
 
 
+# Extern-kernel consumers must read a materialized contiguous buffer, so a cat
+# feeding only them gains shared-read horizontal fusion without extra
+# materialization. Pointwise/reduction consumers are excluded: the baseline
+# scheduler may vertically fuse the branches into them, and forcing a
+# slice-writer concat could regress.
+_EXTERN_CAT_CONSUMER_TARGETS = (
+    torch.ops.aten.mm.default,
+    torch.ops.aten.addmm.default,
+    torch.ops.aten.bmm.default,
+    torch.ops.aten.convolution.default,
+    torch.ops.aten._scaled_mm.default,
+)
+
+
+def _cat_extern_or_output_users(node: torch.fx.Node) -> bool:
+    if not node.users:
+        return False
+    return all(
+        user.op == "output"
+        or (
+            user.op == "call_function"
+            and user.target in _EXTERN_CAT_CONSUMER_TARGETS
+        )
+        for user in node.users
+    )
+
+
 def _create_shared_read_cat(inputs: Sequence[TensorBox], dim: int) -> TensorBox:
     result = TensorBox(ir.ConcatKernel.create(inputs, dim))
     # Block fusion with reductions only; do not break read reuse between the two pointwise branches.
@@ -152,10 +179,14 @@ def _cat_inputs_share_read(inputs: Sequence[TensorBox]) -> bool:
     if len(inputs) != 2 or config.max_fusion_size < 2 or not is_triton(inputs[0]):
         return False
 
-    # Symbolic shapes must be provably equal; downstream only a single-user terminal real-float cast is accepted.
+    # Symbolic shapes must be provably equal; downstream a single-user terminal
+    # real-float cast, direct outputs, or extern-kernel (GEMM/conv) consumers are
+    # accepted. The latter covers autograd dchunk=cat feeding weight/activation
+    # gradient GEMMs, whose output must be materialized contiguously anyway.
     if not (
         all(user.op == "output" for user in V.current_node.users)
         or _cat_terminal_cast(V.current_node) is not None
+        or _cat_extern_or_output_users(V.current_node)
     ):
         return False
     fx_inputs = V.current_node.args[0]
