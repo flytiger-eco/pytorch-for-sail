@@ -990,28 +990,6 @@ cmake_dependent_option(
   Will be disabled if not supported by the platform" ON
   "USE_CUDA OR USE_ROCM" OFF)
 
-# PPU actlize 1.0.0 (third_party/cutlass @ v1.0.0) stripped the CUTLASS 2.x
-# TensorOp warp/threadblock API (cutlass/gemm/warp/mma_tensor_op*.h,
-# default_mma_core_{ppu0010,sm70,sm75,sm80}.h, gemm_sparse_with_visitor.h, ...).
-# The features below cannot compile against that subset, so each one is switched
-# off through a compile macro of the same name; the disabled list is tracked in
-# pt213-actlize100-build/actlize100-disabled.md.
-option(
-  PPU_ACTLIZE100_DISABLE_MEM_EFF_ATTENTION
-  "Drop the CUTLASS-based ATen mem_eff_attention kernels (actlize 1.0.0)"
-  ON)
-option(
-  PPU_ACTLIZE100_DISABLE_SPARSE_SEMI_STRUCTURED
-  "Disable semi-structured sparse CUTLASS kernels (actlize 1.0.0)"
-  ON)
-option(
-  PPU_ACTLIZE100_DISABLE_CUTLASS_EXTENSIONS
-  "Disable weight-only mixed-dtype linear kernels built on cutlass_extensions (actlize 1.0.0)"
-  ON)
-option(
-  PPU_ACTLIZE100_DISABLE_CUTLASS_GROUPED_GEMM
-  "Disable the CUTLASS grouped GEMM fast path of nested bmm (actlize 1.0.0)"
-  ON)
 option(
   PPU_MEM_EFF_CUTLASS3
   "Build the CUTLASS 3-style PPU mem_eff_attention kernels (cutlass3/)"
