@@ -369,7 +369,8 @@ _efficient_attention_backward(
     const std::optional<double> scale,
     std::optional <int64_t> num_splits_key,
     const std::optional<int64_t> window_size,
-    const bool shared_storage_dqdkdv) {
+    const bool shared_storage_dqdkdv,
+    const std::optional<at::Tensor>& seqlen_k) {
 #if defined(USE_MEM_EFF_ATTENTION)
 #ifdef USE_PPU
   // Get device arch
@@ -390,9 +391,14 @@ _efficient_attention_backward(
         cu_seqlens_q_dummy, cu_seqlens_k_dummy, max_seqlen_q,
         max_seqlen_k, logsumexp, dropout_p,
         philox_seed, philox_offset, custom_mask_type,
-        bias_requires_grad, scale, num_splits_key.value_or(0), window_size, shared_storage_dqdkdv);
+        bias_requires_grad, scale, num_splits_key.value_or(0), window_size,
+        shared_storage_dqdkdv, seqlen_k);
     }
 
+    TORCH_CHECK(
+        !(seqlen_k.has_value() && seqlen_k->defined()),
+        "_efficient_attention_backward: `seqlen_k` is only supported by the "
+        "cutlass3 backend");
     if (window_size.has_value()) {
       TORCH_WARN_ONCE("Warning! window_size was used here!");
     }
@@ -414,7 +420,8 @@ _efficient_attention_backward(
       cu_seqlens_q_dummy, cu_seqlens_k_dummy, max_seqlen_q,
       max_seqlen_k, logsumexp, dropout_p,
       philox_seed, philox_offset, custom_mask_type,
-      bias_requires_grad, scale, num_splits_key.value_or(0), window_size, shared_storage_dqdkdv);
+      bias_requires_grad, scale, num_splits_key.value_or(0), window_size,
+      shared_storage_dqdkdv, seqlen_k);
   } else {
     // Not support Arch
     TORCH_CHECK(false, "Unsupported architecture: ", arch, ". Only SM80 (8.0) and SM89 (8.9) are supported.");
@@ -426,7 +433,8 @@ _efficient_attention_backward(
     cu_seqlens_q_dummy, cu_seqlens_k_dummy, max_seqlen_q,
     max_seqlen_k, logsumexp, dropout_p,
     philox_seed, philox_offset, custom_mask_type,
-    bias_requires_grad, scale, num_splits_key.value_or(0), window_size, shared_storage_dqdkdv);
+    bias_requires_grad, scale, num_splits_key.value_or(0), window_size,
+    shared_storage_dqdkdv, seqlen_k);
 #endif // USE_PPU
 #endif // defined(USE_MEM_EFF_ATTENTION)
   TORCH_CHECK(false, "USE_MEM_EFF_ATTENTION was not enabled for build.")

@@ -31,6 +31,7 @@ CUTLASS_DEVICE void fmha_bwd_dq_device(FmhaBwdParams const& params, char* smem_r
   using TiledMma = typename Traits::TiledMma;
   using TensorStorage = typename Traits::TensorStorageDQ;
   using TileShape_MNK = typename Traits::TileShape_MNK;
+  using TileShape_MNKV = typename Traits::TileShape_MNKV;
   using SmemLayoutQ = typename Traits::SmemLayoutQ;
   using SmemLayoutdO = typename Traits::SmemLayoutdO;
   using SmemLayoutKStaged = typename Traits::SmemLayoutKStaged;
@@ -65,7 +66,11 @@ CUTLASS_DEVICE void fmha_bwd_dq_device(FmhaBwdParams const& params, char* smem_r
     q_start = params.cu_seqlens_q[bidb];
     k_start = params.cu_seqlens_k[bidb];
     seqlen_q = params.cu_seqlens_q[bidb + 1] - q_start;
-    seqlen_k = params.cu_seqlens_k[bidb + 1] - k_start;
+    if (params.seqlen_k_ptr != nullptr) {
+      seqlen_k = params.seqlen_k_ptr[bidb];
+    } else {
+      seqlen_k = params.cu_seqlens_k[bidb + 1] - k_start;
+    }
   }
   int const row_base = m_block * kBlockM;
   if (row_base >= seqlen_q) {
@@ -80,7 +85,9 @@ CUTLASS_DEVICE void fmha_bwd_dq_device(FmhaBwdParams const& params, char* smem_r
         params.rng_offset_intragraph;
   }
   uint64_t const dropout_offset_bh = rng_offset +
-      uint64_t(int64_t(bidb) * int64_t(params.num_heads) + int64_t(bidh));
+      (uint64_t(int64_t(bidb)) * uint64_t(params.num_heads) +
+       uint64_t(int64_t(bidh))) *
+          uint64_t(params.seqlen_q) * uint64_t(params.seqlen_k);
 
   auto batch_row_off = [&](int64_t strideB, int64_t strideM, int start) -> int64_t {
     return is_varlen ? (int64_t(start) * strideM) : (int64_t(bidb) * strideB);
@@ -132,7 +139,7 @@ CUTLASS_DEVICE void fmha_bwd_dq_device(FmhaBwdParams const& params, char* smem_r
       make_stride(params.q_strideM, _1{}));
   Tensor mdO = make_tensor(
       make_gmem_ptr(do_base),
-      make_shape(seqlen_q, params.head_dim),
+      make_shape(seqlen_q, params.head_dim_v),
       make_stride(params.do_strideM, _1{}));
   Tensor mK = make_tensor(
       make_gmem_ptr(k_base),
@@ -146,11 +153,11 @@ CUTLASS_DEVICE void fmha_bwd_dq_device(FmhaBwdParams const& params, char* smem_r
   Tensor gQ = local_tile(
       mQ, select<0, 2>(TileShape_MNK{}), make_coord(m_block, _0{}));  // (M, K)
   Tensor gdO = local_tile(
-      mdO, select<0, 2>(TileShape_MNK{}), make_coord(m_block, _0{}));  // (M, K)
+      mdO, select<0, 2>(TileShape_MNKV{}), make_coord(m_block, _0{}));  // (M, Kv)
   Tensor gK = local_tile(
       mK, select<1, 2>(TileShape_MNK{}), make_coord(_, _0{}));  // (N, K, _)
   Tensor gV = local_tile(
-      mV, select<1, 2>(TileShape_MNK{}), make_coord(_, _0{}));  // (N, K, _)
+      mV, select<1, 2>(TileShape_MNKV{}), make_coord(_, _0{}));  // (N, Kv, _)
 
   // ── Gmem tiled copy + predicates ─────────────────────────────────────────
   GmemTiledCopyQKV gmem_tiled_copy;
@@ -175,18 +182,31 @@ CUTLASS_DEVICE void fmha_bwd_dq_device(FmhaBwdParams const& params, char* smem_r
     tQpQ(k) = get<1>(tQcQ(_0{}, _0{}, k)) < params.head_dim;
   }
 
-  Tensor cKV = make_identity_tensor(select<1, 2>(TileShape_MNK{}));
-  Tensor tKVcKV = gmem_thr.partition_S(cKV);
-  Tensor t0KVcKV = gmem_thr0.partition_S(cKV);
+  Tensor cO = make_identity_tensor(select<0, 2>(TileShape_MNKV{}));
+  Tensor tOcO = gmem_thr.partition_S(cO);
+  Tensor t0OcO = gmem_thr0.partition_S(cO);
+  Tensor tOpdO = make_tensor<bool>(make_shape(size<2>(tdOsdO_g)));
+  #pragma unroll
+  for (int k = 0; k < size(tOpdO); ++k) {
+    tOpdO(k) = get<1>(tOcO(_0{}, _0{}, k)) < params.head_dim_v;
+  }
+
+  Tensor cK = make_identity_tensor(select<1, 2>(TileShape_MNK{}));
+  Tensor tKcK = gmem_thr.partition_S(cK);
+  Tensor t0KcK = gmem_thr0.partition_S(cK);
   Tensor tKpK = make_tensor<bool>(make_shape(size<2>(tKsK_g)));
-  Tensor tVpV = make_tensor<bool>(make_shape(size<2>(tVsV_g)));
   #pragma unroll
   for (int k = 0; k < size(tKpK); ++k) {
-    tKpK(k) = get<1>(tKVcKV(_0{}, _0{}, k)) < params.head_dim;
+    tKpK(k) = get<1>(tKcK(_0{}, _0{}, k)) < params.head_dim;
   }
+
+  Tensor cV = make_identity_tensor(select<1, 2>(TileShape_MNKV{}));
+  Tensor tVcV = gmem_thr.partition_S(cV);
+  Tensor t0VcV = gmem_thr0.partition_S(cV);
+  Tensor tVpV = make_tensor<bool>(make_shape(size<2>(tVsV_g)));
   #pragma unroll
   for (int k = 0; k < size(tVpV); ++k) {
-    tVpV(k) = get<1>(tKVcKV(_0{}, _0{}, k)) < params.head_dim_v;
+    tVpV(k) = get<1>(tVcV(_0{}, _0{}, k)) < params.head_dim_v;
   }
 
   // ── MMA fragments ────────────────────────────────────────────────────────
@@ -226,7 +246,7 @@ CUTLASS_DEVICE void fmha_bwd_dq_device(FmhaBwdParams const& params, char* smem_r
   // ── Load Q and dO once ───────────────────────────────────────────────────
   int const q_row_limit = seqlen_q - m_block * kBlockM - int(get<0>(tQcQ(_0{}, _0{}, _0{})));
   copy<false, false, true, true>(gmem_tiled_copy, tQgQ, tQsQ_g, t0QcQ, tQpQ, q_row_limit);
-  copy<false, false, true, true>(gmem_tiled_copy, tdOgdO, tdOsdO_g, t0QcQ, tQpQ, q_row_limit);
+  copy<false, false, true, true>(gmem_tiled_copy, tdOgdO, tdOsdO_g, t0OcO, tOpdO, q_row_limit);
   cute::cp_async_fence();
   cp_async_wait<0>();
   __syncthreads();
@@ -262,15 +282,15 @@ CUTLASS_DEVICE void fmha_bwd_dq_device(FmhaBwdParams const& params, char* smem_r
 
   auto load_kv_block = [&](int const nb, int const stage) {
     int const kv_row_limit =
-        seqlen_k - nb * kBlockN - int(get<0>(tKVcKV(_0{}, _0{}, _0{})));
+        seqlen_k - nb * kBlockN - int(get<0>(tKcK(_0{}, _0{}, _0{})));
     auto sK_dst = tKsK_g(_, _, _, stage);
     auto sV_dst = tVsV_g(_, _, _, stage);
     copy<false, false, true, true>(
         gmem_tiled_copy, tKgK(_, _, _, nb), sK_dst,
-        t0KVcKV, tKpK, kv_row_limit);
+        t0KcK, tKpK, kv_row_limit);
     copy<false, false, true, true>(
         gmem_tiled_copy, tVgV(_, _, _, nb), sV_dst,
-        t0KVcKV, tVpV, kv_row_limit);
+        t0VcV, tVpV, kv_row_limit);
     cute::cp_async_fence();
   };
   if constexpr (kStages > 1) {
@@ -389,6 +409,7 @@ CUTLASS_DEVICE void fmha_bwd_dkv_device(FmhaBwdParams const& params, char* smem_
   using TiledMma = typename Traits::TiledMma;
   using TensorStorage = typename Traits::TensorStorageDKV;
   using TileShape_MNK = typename Traits::TileShape_MNK;
+  using TileShape_MNKV = typename Traits::TileShape_MNKV;
   using SmemLayoutQStaged = typename Traits::SmemLayoutQStaged;
   using SmemLayoutdOStaged = typename Traits::SmemLayoutdOStaged;
   using SmemLayoutK = typename Traits::SmemLayoutK;
@@ -425,7 +446,11 @@ CUTLASS_DEVICE void fmha_bwd_dkv_device(FmhaBwdParams const& params, char* smem_
     q_start = params.cu_seqlens_q[bidb];
     k_start = params.cu_seqlens_k[bidb];
     seqlen_q = params.cu_seqlens_q[bidb + 1] - q_start;
-    seqlen_k = params.cu_seqlens_k[bidb + 1] - k_start;
+    if (params.seqlen_k_ptr != nullptr) {
+      seqlen_k = params.seqlen_k_ptr[bidb];
+    } else {
+      seqlen_k = params.cu_seqlens_k[bidb + 1] - k_start;
+    }
   }
   int const row_base_k = n_block * kBlockN;
   if (row_base_k >= seqlen_k) {
@@ -440,7 +465,9 @@ CUTLASS_DEVICE void fmha_bwd_dkv_device(FmhaBwdParams const& params, char* smem_
         params.rng_offset_intragraph;
   }
   uint64_t const dropout_offset_bh = rng_offset +
-      uint64_t(int64_t(bidb) * int64_t(params.num_heads) + int64_t(bidh));
+      (uint64_t(int64_t(bidb)) * uint64_t(params.num_heads) +
+       uint64_t(int64_t(bidh))) *
+          uint64_t(params.seqlen_q) * uint64_t(params.seqlen_k);
 
   auto batch_row_off = [&](int64_t strideB, int64_t strideM, int start) -> int64_t {
     return is_varlen ? (int64_t(start) * strideM) : (int64_t(bidb) * strideB);
@@ -494,7 +521,7 @@ CUTLASS_DEVICE void fmha_bwd_dkv_device(FmhaBwdParams const& params, char* smem_
       make_stride(params.q_strideM, _1{}));
   Tensor mdO = make_tensor(
       make_gmem_ptr(do_base),
-      make_shape(seqlen_q, params.head_dim),
+      make_shape(seqlen_q, params.head_dim_v),
       make_stride(params.do_strideM, _1{}));
   Tensor mK = make_tensor(
       make_gmem_ptr(k_base),
@@ -508,11 +535,11 @@ CUTLASS_DEVICE void fmha_bwd_dkv_device(FmhaBwdParams const& params, char* smem_
   Tensor gQ = local_tile(
       mQ, select<0, 2>(TileShape_MNK{}), make_coord(_, _0{}));  // (M, K, _)
   Tensor gdO = local_tile(
-      mdO, select<0, 2>(TileShape_MNK{}), make_coord(_, _0{}));  // (M, K, _)
+      mdO, select<0, 2>(TileShape_MNKV{}), make_coord(_, _0{}));  // (M, Kv, _)
   Tensor gK = local_tile(
       mK, select<1, 2>(TileShape_MNK{}), make_coord(n_block, _0{}));  // (N, K)
   Tensor gV = local_tile(
-      mV, select<1, 2>(TileShape_MNK{}), make_coord(n_block, _0{}));  // (N, K)
+      mV, select<1, 2>(TileShape_MNKV{}), make_coord(n_block, _0{}));  // (N, Kv)
 
   // ── Gmem tiled copy + predicates ─────────────────────────────────────────
   GmemTiledCopyQKV gmem_tiled_copy;
@@ -537,18 +564,31 @@ CUTLASS_DEVICE void fmha_bwd_dkv_device(FmhaBwdParams const& params, char* smem_
     tQpQ(k) = get<1>(tQcQ(_0{}, _0{}, k)) < params.head_dim;
   }
 
-  Tensor cKV = make_identity_tensor(select<1, 2>(TileShape_MNK{}));
-  Tensor tKVcKV = gmem_thr.partition_S(cKV);
-  Tensor t0KVcKV = gmem_thr0.partition_S(cKV);
+  Tensor cO = make_identity_tensor(select<0, 2>(TileShape_MNKV{}));
+  Tensor tOcO = gmem_thr.partition_S(cO);
+  Tensor t0OcO = gmem_thr0.partition_S(cO);
+  Tensor tOpdO = make_tensor<bool>(make_shape(size<2>(tdOsdO_g)));
+  #pragma unroll
+  for (int k = 0; k < size(tOpdO); ++k) {
+    tOpdO(k) = get<1>(tOcO(_0{}, _0{}, k)) < params.head_dim_v;
+  }
+
+  Tensor cK = make_identity_tensor(select<1, 2>(TileShape_MNK{}));
+  Tensor tKcK = gmem_thr.partition_S(cK);
+  Tensor t0KcK = gmem_thr0.partition_S(cK);
   Tensor tKpK = make_tensor<bool>(make_shape(size<2>(tKsK_g)));
-  Tensor tVpV = make_tensor<bool>(make_shape(size<2>(tVsV_g)));
   #pragma unroll
   for (int k = 0; k < size(tKpK); ++k) {
-    tKpK(k) = get<1>(tKVcKV(_0{}, _0{}, k)) < params.head_dim;
+    tKpK(k) = get<1>(tKcK(_0{}, _0{}, k)) < params.head_dim;
   }
+
+  Tensor cV = make_identity_tensor(select<1, 2>(TileShape_MNKV{}));
+  Tensor tVcV = gmem_thr.partition_S(cV);
+  Tensor t0VcV = gmem_thr0.partition_S(cV);
+  Tensor tVpV = make_tensor<bool>(make_shape(size<2>(tVsV_g)));
   #pragma unroll
   for (int k = 0; k < size(tVpV); ++k) {
-    tVpV(k) = get<1>(tKVcKV(_0{}, _0{}, k)) < params.head_dim_v;
+    tVpV(k) = get<1>(tVcV(_0{}, _0{}, k)) < params.head_dim_v;
   }
 
   // ── MMA fragments ────────────────────────────────────────────────────────
@@ -557,7 +597,7 @@ CUTLASS_DEVICE void fmha_bwd_dkv_device(FmhaBwdParams const& params, char* smem_
   Tensor tSrS = partition_fragment_C(tiled_mma, select<0, 1>(TileShape_MNK{}));
   Tensor tdPrdP = partition_fragment_C(tiled_mma, select<0, 1>(TileShape_MNK{}));
   Tensor tdKrdK = partition_fragment_C(tiled_mma, select<1, 2>(TileShape_MNK{}));
-  Tensor tdVrdV = partition_fragment_C(tiled_mma, select<1, 2>(TileShape_MNK{}));
+  Tensor tdVrdV = partition_fragment_C(tiled_mma, select<1, 2>(TileShape_MNKV{}));
   Tensor tSrQ = thr_mma.partition_fragment_A(sQ(_, _, _0{}));
   Tensor tSrK = thr_mma.partition_fragment_B(sK);
   Tensor tdPrdO = thr_mma.partition_fragment_A(sdO(_, _, _0{}));
@@ -593,9 +633,9 @@ CUTLASS_DEVICE void fmha_bwd_dkv_device(FmhaBwdParams const& params, char* smem_
 
   // ── Load K and V once ────────────────────────────────────────────────────
   int const kv_row_limit =
-      seqlen_k - n_block * kBlockN - int(get<0>(tKVcKV(_0{}, _0{}, _0{})));
-  copy<false, false, true, true>(gmem_tiled_copy, tKgK, tKsK_g, t0KVcKV, tKpK, kv_row_limit);
-  copy<false, false, true, true>(gmem_tiled_copy, tVgV, tVsV_g, t0KVcKV, tVpV, kv_row_limit);
+      seqlen_k - n_block * kBlockN - int(get<0>(tKcK(_0{}, _0{}, _0{})));
+  copy<false, false, true, true>(gmem_tiled_copy, tKgK, tKsK_g, t0KcK, tKpK, kv_row_limit);
+  copy<false, false, true, true>(gmem_tiled_copy, tVgV, tVsV_g, t0VcV, tVpV, kv_row_limit);
   cute::cp_async_fence();
   cp_async_wait<0>();
   __syncthreads();
@@ -643,7 +683,7 @@ CUTLASS_DEVICE void fmha_bwd_dkv_device(FmhaBwdParams const& params, char* smem_
         t0QcQ, tQpQ, q_row_limit);
     copy<false, false, true, true>(
         gmem_tiled_copy, tdOgdO(_, _, _, mb), sdO_dst,
-        t0QcQ, tQpQ, q_row_limit);
+        t0OcO, tOpdO, q_row_limit);
     cute::cp_async_fence();
   };
   if constexpr (kStages > 1) {
@@ -756,7 +796,7 @@ CUTLASS_DEVICE void fmha_bwd_dkv_device(FmhaBwdParams const& params, char* smem_
   fmha_bwd_epilogue_store<Element, kBlockN, kHeadDim>(
       tdKrdK, thread_idx, tiled_mma, dk_base, params.dk_strideM,
       row_base_k, seqlen_k, params.head_dim, params.softmax_scale);
-  fmha_bwd_epilogue_store<Element, kBlockN, kHeadDim>(
+  fmha_bwd_epilogue_store<Element, kBlockN, kHeadDimV>(
       tdVrdV, thread_idx, tiled_mma, dv_base, params.dv_strideM,
       row_base_k, seqlen_k, params.head_dim_v, 1.f);
 #else

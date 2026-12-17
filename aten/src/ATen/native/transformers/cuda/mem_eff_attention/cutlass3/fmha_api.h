@@ -71,6 +71,7 @@ struct FmhaBwdParams {
   void* dv_ptr = nullptr;
   const int32_t* cu_seqlens_q = nullptr;
   const int32_t* cu_seqlens_k = nullptr;
+  const int32_t* seqlen_k_ptr = nullptr;
   void* grad_bias_ptr = nullptr;
 
   int64_t q_strideB = 0, q_strideM = 0, q_strideH = 0;
