@@ -85,6 +85,94 @@ void check_cutlass3_gmem_16b_aligned(
       name, ": strides must be multiples of ", align_elems,
       " elements (16 bytes) for cp.async");
 }
+
+// The varlen kernels derive each segment length from the cu_seqlens arrays,
+// while max_seqlen_q/max_seqlen_k only size the launch grid and the LSE
+// allocation. A maximum smaller than the largest segment leaves output rows
+// unwritten (and a non-positive one drops the launch entirely), so validate
+// the offsets against the reported maxima before allocating or launching.
+// Stream capture cannot read GPU data back, so only the host-side bounds are
+// enforced while a graph is being captured.
+void check_cutlass3_varlen_metadata(
+    const at::Tensor& cu_seqlens_q,
+    const at::Tensor& cu_seqlens_k,
+    const std::optional<at::Tensor>& seqlen_k,
+    int64_t max_seqlen_q,
+    int64_t max_seqlen_k,
+    int64_t num_q_tokens,
+    int64_t num_k_tokens,
+    const char* op) {
+  TORCH_CHECK(
+      max_seqlen_q > 0, op, ": max_seqlen_q must be positive, got ",
+      max_seqlen_q);
+  TORCH_CHECK(
+      max_seqlen_q <= num_q_tokens, op, ": max_seqlen_q (", max_seqlen_q,
+      ") exceeds the total number of query tokens (", num_q_tokens, ")");
+  TORCH_CHECK(
+      max_seqlen_k > 0, op, ": max_seqlen_k must be positive, got ",
+      max_seqlen_k);
+  TORCH_CHECK(
+      max_seqlen_k <= num_k_tokens, op, ": max_seqlen_k (", max_seqlen_k,
+      ") exceeds the total number of key/value tokens (", num_k_tokens, ")");
+  if (at::cuda::currentStreamCaptureStatus() !=
+      at::cuda::CaptureStatus::None) {
+    return;
+  }
+  auto cu_q = cu_seqlens_q.cpu();
+  auto cu_k = cu_seqlens_k.cpu();
+  int32_t const* q_offsets = cu_q.const_data_ptr<int32_t>();
+  int32_t const* k_offsets = cu_k.const_data_ptr<int32_t>();
+  int64_t const num_batches = cu_q.numel() - 1;
+  TORCH_CHECK(
+      q_offsets[0] == 0, op, ": cu_seqlens_q must start at 0, got ",
+      q_offsets[0]);
+  TORCH_CHECK(
+      k_offsets[0] == 0, op, ": cu_seqlens_k must start at 0, got ",
+      k_offsets[0]);
+  TORCH_CHECK(
+      q_offsets[num_batches] == num_q_tokens, op,
+      ": cu_seqlens_q must end at the number of query tokens (",
+      num_q_tokens, "), got ", q_offsets[num_batches]);
+  TORCH_CHECK(
+      k_offsets[num_batches] == num_k_tokens, op,
+      ": cu_seqlens_k must end at the number of key/value tokens (",
+      num_k_tokens, "), got ", k_offsets[num_batches]);
+  at::Tensor seqlen_k_host;
+  if (seqlen_k.has_value()) {
+    TORCH_CHECK(
+        seqlen_k->size(0) == num_batches, op,
+        ": seqlen_k must have one entry per batch (expected ", num_batches,
+        ", got ", seqlen_k->size(0), ")");
+    seqlen_k_host = seqlen_k->cpu();
+  }
+  int32_t const* sk = seqlen_k_host.defined()
+      ? seqlen_k_host.const_data_ptr<int32_t>()
+      : nullptr;
+  int64_t max_q_span = 0, max_k_span = 0;
+  for (int64_t b = 0; b < num_batches; ++b) {
+    int64_t const q_span = q_offsets[b + 1] - q_offsets[b];
+    int64_t const k_span = k_offsets[b + 1] - k_offsets[b];
+    TORCH_CHECK(
+        q_span >= 0, op, ": cu_seqlens_q must be non-decreasing (batch ", b,
+        ")");
+    TORCH_CHECK(
+        k_span >= 0, op, ": cu_seqlens_k must be non-decreasing (batch ", b,
+        ")");
+    max_q_span = std::max(max_q_span, q_span);
+    int64_t effective_k = k_span;
+    if (sk != nullptr) {
+      // Mirrors the device-side clamp of the per-batch seqlen_k.
+      effective_k = std::min<int64_t>(std::max<int64_t>(sk[b], 0), k_span);
+    }
+    max_k_span = std::max(max_k_span, effective_k);
+  }
+  TORCH_CHECK(
+      max_q_span <= max_seqlen_q, op, ": max_seqlen_q (", max_seqlen_q,
+      ") is smaller than the largest query segment (", max_q_span, ")");
+  TORCH_CHECK(
+      max_k_span <= max_seqlen_k, op, ": max_seqlen_k (", max_seqlen_k,
+      ") is smaller than the largest key/value segment (", max_k_span, ")");
+}
 } // namespace
 
 std::tuple<Tensor, Tensor, Tensor, Tensor, c10::SymInt, c10::SymInt>
@@ -226,6 +314,16 @@ efficient_attention_forward_cutlass_origin(
         is_varlen,
         "efficient_attention_forward_cutlass_origin (cutlass3): seqlen_k is "
         "only supported with cu_seqlens_q/cu_seqlens_k (varlen) inputs");
+  }
+
+  if (is_varlen) {
+    // The grid and the LSE allocation are sized by max_seqlen_q/max_seqlen_k
+    // while the kernels derive each segment from cu_seqlens; reject metadata
+    // that would drop output rows or read outside the Q/K buffers.
+    check_cutlass3_varlen_metadata(
+        *seqstart_q, *seqstart_k, seqlen_k, max_seqlen_q, max_seqlen_k,
+        query.size(1), key.size(1),
+        "efficient_attention_forward_cutlass_origin (cutlass3)");
   }
 
   at::cuda::CUDAGuard device_guard(query.device());
@@ -569,12 +667,8 @@ mem_efficient_attention_backward_cutlass_origin(
     TORCH_CHECK(cu_seqlens_q->size(0) == cu_seqlens_k->size(0));
     TORCH_CHECK(cu_seqlens_q->size(0) >= 1);
     TORCH_CHECK(query.size(0) == 1, "cu_seqlen only supports batch_size=1");
-    TORCH_CHECK(max_seqlen_q > 0, "max_seqlen_q required with `cu_seqlens_q`");
-    TORCH_CHECK(max_seqlen_k > 0, "max_seqlen_k required with `cu_seqlens_k`");
-    TORCH_CHECK(
-        max_seqlen_k <= key.size(1), "Invalid max_seqlen_k:", max_seqlen_k);
-    TORCH_CHECK(
-        max_seqlen_q <= query.size(1), "Invalid max_seqlen_q:", max_seqlen_q);
+    // max_seqlen_q/max_seqlen_k are validated against the offsets together
+    // with seqlen_k right below.
     num_batches = cu_seqlens_q->size(0) - 1;
   } else {
     max_seqlen_q = query.size(1);
@@ -600,6 +694,12 @@ mem_efficient_attention_backward_cutlass_origin(
         is_varlen,
         "mem_efficient_attention_backward_cutlass_origin (cutlass3): seqlen_k "
         "is only supported with cu_seqlens_q/cu_seqlens_k (varlen) inputs");
+  }
+  if (is_varlen) {
+    check_cutlass3_varlen_metadata(
+        *cu_seqlens_q, *cu_seqlens_k, seqlen_k_t, max_seqlen_q, max_seqlen_k,
+        query.size(1), key.size(1),
+        "mem_efficient_attention_backward_cutlass_origin (cutlass3)");
   }
 
   at::cuda::CUDAGuard device_guard(query.device());
