@@ -1253,14 +1253,65 @@ class TestMemEffCutlass3Features(unittest.TestCase):
                     grad_out, q, k, v, None, out, lse, seed_t, offset_t,
                     cu_q, cu_k, max_q, max_k, 0, scale, seqlen_k=sk)
 
-        # Dense inputs also validate rank/length when seqlen_k is provided.
+        # Dense inputs reject seqlen_k: per-batch lengths only apply to varlen.
         qd = torch.randn(1, 9, h, d, device=DEVICE, dtype=dtype)
         kd = torch.randn(1, 13, h, d, device=DEVICE, dtype=dtype)
         vd = torch.randn(1, 13, h, d, device=DEVICE, dtype=dtype)
         with self.assertRaisesRegex(RuntimeError, "seqlen_k"):
             _run_forward(qd, kd, vd, seqlen_k=bad_2d)
-        with self.assertRaisesRegex(RuntimeError, "seqlen_k"):
-            _run_forward(qd, kd, vd, seqlen_k=bad_len)
+        sk_dense = torch.tensor([1], dtype=torch.int32, device=DEVICE)
+        with self.assertRaisesRegex(RuntimeError, "varlen"):
+            _run_forward(qd, kd, vd, seqlen_k=sk_dense)
+        out_d, lse_d, seed_d, offset_d, _, _ = _run_forward(qd, kd, vd)
+        torch.cuda.synchronize()
+        grad_out_d = torch.randn_like(out_d)
+        with self.assertRaisesRegex(RuntimeError, "varlen"):
+            _run_backward(grad_out_d, qd, kd, vd, None, out_d, lse_d,
+                          seed_d, offset_d, max_q=9, max_k=13,
+                          seqlen_k=sk_dense)
+
+    def test_varlen_seqlen_k_out_of_range_clamped(self):
+        # Out-of-range per-batch lengths are clamped to the batch's K/V span:
+        # negative -> 0, greater than span -> span.
+        h, d = 2, 64
+        lens_q = [9, 17, 5]
+        lens_k = [13, 19, 7]
+        max_q, max_k = max(lens_q), max(lens_k)
+        cu_q = torch.tensor([0] + list(itertools.accumulate(lens_q)),
+                            dtype=torch.int32, device=DEVICE)
+        cu_k = torch.tensor([0] + list(itertools.accumulate(lens_k)),
+                            dtype=torch.int32, device=DEVICE)
+        sk_oob = torch.tensor([100, -5, 7], dtype=torch.int32, device=DEVICE)
+        sk_ok = torch.tensor([13, 0, 7], dtype=torch.int32, device=DEVICE)
+        for dtype, mask_type in itertools.product(
+                (*DTYPES, torch.float32), (0, 1, 2)):
+            torch.manual_seed(844)
+            scale = 1.0 / math.sqrt(d)
+            q = torch.randn(1, sum(lens_q), h, d, device=DEVICE, dtype=dtype)
+            k = torch.randn(1, sum(lens_k), h, d, device=DEVICE, dtype=dtype)
+            v = torch.randn(1, sum(lens_k), h, d, device=DEVICE, dtype=dtype)
+            out_oob, lse_oob, seed_oob, off_oob, _, _ = _run_forward(
+                q, k, v, None, cu_q, cu_k, max_q, max_k, mask_type, scale,
+                seqlen_k=sk_oob)
+            out_ok, lse_ok, seed_ok, off_ok, _, _ = _run_forward(
+                q, k, v, None, cu_q, cu_k, max_q, max_k, mask_type, scale,
+                seqlen_k=sk_ok)
+            torch.cuda.synchronize()
+            tag = f"seqlen_k clamp dtype={dtype} mask={mask_type}"
+            self.assertTrue(torch.equal(out_oob, out_ok), f"{tag} out differs")
+            self.assertTrue(torch.equal(lse_oob, lse_ok), f"{tag} lse differs")
+            grad_out = torch.randn_like(out_ok)
+            bwd_oob = _run_backward(
+                grad_out, q, k, v, None, out_oob, lse_oob, seed_oob, off_oob,
+                cu_q, cu_k, max_q, max_k, mask_type, scale, seqlen_k=sk_oob)
+            bwd_ok = _run_backward(
+                grad_out, q, k, v, None, out_ok, lse_ok, seed_ok, off_ok,
+                cu_q, cu_k, max_q, max_k, mask_type, scale, seqlen_k=sk_ok)
+            torch.cuda.synchronize()
+            for name, a, b_ in zip(("dq", "dk", "dv"), bwd_oob[:3],
+                                   bwd_ok[:3]):
+                self.assertTrue(torch.equal(a, b_),
+                                f"{tag} {name} differs")
 
     def test_invalid_bias_validation(self):
         b, h, m, n, d = 1, 2, 17, 33, 64
@@ -1490,6 +1541,26 @@ class TestMemEffCutlass3Features(unittest.TestCase):
             v = torch.randn(b, n, h, 32, device=DEVICE, dtype=dtype)
             with self.assertRaisesRegex(RuntimeError, "head_dim"):
                 _run_forward(q, k, v)
+
+    def test_backward_shared_storage_head_dim_v_mismatch(self):
+        # float32 supports head_dim_v != head_dim, but shared_storage_dqdkdv
+        # allocates dK/dV with the same width as Q/K; mismatched V must be
+        # rejected instead of returning a wrong-shaped grad_v.
+        b, h, m, n = 1, 2, 33, 65
+        d, dv = 64, 32
+        torch.manual_seed(864)
+        scale = 1.0 / math.sqrt(d)
+        q = torch.randn(b, m, h, d, device=DEVICE, dtype=torch.float32)
+        k = torch.randn(b, n, h, d, device=DEVICE, dtype=torch.float32)
+        v = torch.randn(b, n, h, dv, device=DEVICE, dtype=torch.float32)
+        out, lse, seed_t, offset_t, _, _ = _run_forward(
+            q, k, v, None, None, None, None, None, 0, scale)
+        torch.cuda.synchronize()
+        grad_out = torch.randn_like(out)
+        with self.assertRaisesRegex(RuntimeError, "shared_storage_dqdkdv"):
+            _run_backward(grad_out, q, k, v, None, out, lse, seed_t, offset_t,
+                          None, None, m, n, 0, scale,
+                          shared_storage_dqdkdv=True)
 
     def test_f32_sdpa_forward_backward(self):
         b, h, m, n, d = 1, 2, 33, 65, 64

@@ -67,7 +67,10 @@ CUTLASS_DEVICE void fmha_bwd_dq_device(FmhaBwdParams const& params, char* smem_r
     k_start = params.cu_seqlens_k[bidb];
     seqlen_q = params.cu_seqlens_q[bidb + 1] - q_start;
     if (params.seqlen_k_ptr != nullptr) {
-      seqlen_k = params.seqlen_k_ptr[bidb];
+      // Clamp to this batch's K/V span so malformed values cannot read past
+      // the segment or produce negative extents.
+      int const k_span = params.cu_seqlens_k[bidb + 1] - k_start;
+      seqlen_k = min(max(params.seqlen_k_ptr[bidb], 0), k_span);
     } else {
       seqlen_k = params.cu_seqlens_k[bidb + 1] - k_start;
     }
@@ -447,7 +450,10 @@ CUTLASS_DEVICE void fmha_bwd_dkv_device(FmhaBwdParams const& params, char* smem_
     k_start = params.cu_seqlens_k[bidb];
     seqlen_q = params.cu_seqlens_q[bidb + 1] - q_start;
     if (params.seqlen_k_ptr != nullptr) {
-      seqlen_k = params.seqlen_k_ptr[bidb];
+      // Clamp to this batch's K/V span so malformed values cannot read past
+      // the segment or produce negative extents.
+      int const k_span = params.cu_seqlens_k[bidb + 1] - k_start;
+      seqlen_k = min(max(params.seqlen_k_ptr[bidb], 0), k_span);
     } else {
       seqlen_k = params.cu_seqlens_k[bidb + 1] - k_start;
     }
