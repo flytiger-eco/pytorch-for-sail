@@ -14,7 +14,7 @@ import torch
 import torch._inductor.config as config
 from torch._inductor import lowering, metrics
 from torch._inductor.test_case import TestCase as InductorTestCase
-from torch._inductor.utils import is_ppu_sm89, run_and_get_code
+from torch._inductor.utils import is_ppu_sm80_or_sm89, run_and_get_code
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -39,8 +39,8 @@ class TestCase(InductorTestCase):
 class SharedReadCatTests(TestCase):
     def setUp(self):
         super().setUp()
-        if not HAS_GPU_AND_TRITON or not is_ppu_sm89(torch.device(DEVICE)):
-            self.skipTest("Shared-read cat optimization requires PPU SM89")
+        if not HAS_GPU_AND_TRITON or not is_ppu_sm80_or_sm89(torch.device(DEVICE)):
+            self.skipTest("Shared-read cat optimization requires PPU SM80/SM89")
         from torch._inductor import ppu_shared_read_cat
 
         self.shared_read_cat = ppu_shared_read_cat
@@ -877,8 +877,8 @@ class SharedReadCatTilingTests(TestCase):
     @parametrize("layout", ["mismatched", "matching", "contiguous", "one_permuted"])
     @parametrize("target", [None, torch.float16, torch.bfloat16, torch.float64])
     def test_producer_read_patterns(self, device, shape, layout, target):
-        if not is_ppu_sm89(torch.device(device)):
-            self.skipTest("Shared-read cat optimization requires PPU SM89")
+        if not is_ppu_sm80_or_sm89(torch.device(device)):
+            self.skipTest("Shared-read cat optimization requires PPU SM80/SM89")
         from torch._inductor import ppu_shared_read_cat
         from torch._inductor.graph import GraphLowering
 
@@ -1071,7 +1071,7 @@ class SharedReadCatAdmissionTests(TestCase):
                     and node in parent.body
                     and isinstance(parent.test, ast.Call)
                     and isinstance(parent.test.func, ast.Name)
-                    and parent.test.func.id == "is_ppu_sm89"
+                    and parent.test.func.id == "is_ppu_sm80_or_sm89"
                 ):
                     return True
                 node = parent
@@ -1116,7 +1116,7 @@ class SharedReadCatAdmissionTests(TestCase):
                 isinstance(node, ast.If)
                 and isinstance(node.test, ast.Call)
                 and isinstance(node.test.func, ast.Name)
-                and node.test.func.id == "is_ppu_sm89"
+                and node.test.func.id == "is_ppu_sm80_or_sm89"
             ):
                 self.assertEqual(len(node.body), 2)
                 self.assertIsInstance(node.body[0], ast.ImportFrom)
@@ -1125,7 +1125,7 @@ class SharedReadCatAdmissionTests(TestCase):
                     self.assertIsInstance(parents[node], ast.With)
 
     @parametrize("target", ["graph", "cast", "cat", "scheduler"])
-    def test_optimization_gates_use_sm89(self, target):
+    def test_optimization_gates_use_sm80_or_sm89(self, target):
         from torch._inductor.graph import GraphLowering
         from torch._inductor.scheduler import Scheduler
 
@@ -1143,11 +1143,11 @@ class SharedReadCatAdmissionTests(TestCase):
             for child in ast.iter_child_nodes(parent)
         }
         for call in calls:
-            if isinstance(call.func, ast.Name) and call.func.id == "is_ppu_sm89":
+            if isinstance(call.func, ast.Name) and call.func.id == "is_ppu_sm80_or_sm89":
                 self.assertIsInstance(parents[call], ast.If)
                 self.assertIs(parents[call].test, call)
         self.assertTrue(
-            any(isinstance(call.func, ast.Name) and call.func.id == "is_ppu_sm89"
+            any(isinstance(call.func, ast.Name) and call.func.id == "is_ppu_sm80_or_sm89"
                 for call in calls)
         )
         for call in calls:
@@ -1177,7 +1177,7 @@ class SharedReadCatAdmissionTests(TestCase):
             if isinstance(node, ast.If)
             and isinstance(node.test, ast.Call)
             and isinstance(node.test.func, ast.Name)
-            and node.test.func.id == "is_ppu_sm89"
+            and node.test.func.id == "is_ppu_sm80_or_sm89"
         ]
         self.assertEqual(len(gates), 2 if target == "graph" else 1)
         for gate in gates:
@@ -1211,7 +1211,7 @@ class SharedReadCatAdmissionTests(TestCase):
             if isinstance(node, ast.If)
             and isinstance(node.test, ast.Call)
             and isinstance(node.test.func, ast.Name)
-            and node.test.func.id == "is_ppu_sm89"
+            and node.test.func.id == "is_ppu_sm80_or_sm89"
             and any(
                 isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
                 and call.func.id == hook for call in ast.walk(node)
@@ -1227,7 +1227,7 @@ class SharedReadCatAdmissionTests(TestCase):
             "result": result,
             "pending_shared_read_cat": False,
             "TensorBox": lowering.TensorBox,
-            "is_ppu_sm89": is_ppu_sm89,
+            "is_ppu_sm80_or_sm89": is_ppu_sm80_or_sm89,
         }
         with (
             ppu_version("test-ppu"),
@@ -1334,7 +1334,7 @@ class SharedReadCatAdmissionTests(TestCase):
 
     @parametrize("ppu,capability,enabled", [
         ("missing", (8, 9), False), (None, (8, 9), False),
-        (False, (8, 9), False), ("test-ppu", (8, 0), False),
+        (False, (8, 9), False), ("test-ppu", (8, 0), True),
         ("test-ppu", (8, 6), False), ("test-ppu", (8, 9), True),
         ("test-ppu", (9, 0), False), ("test-ppu", (10, 0), False),
     ])
@@ -1349,7 +1349,7 @@ class SharedReadCatAdmissionTests(TestCase):
             if isinstance(node, ast.If)
             and isinstance(node.test, ast.Call)
             and isinstance(node.test.func, ast.Name)
-            and node.test.func.id == "is_ppu_sm89"
+            and node.test.func.id == "is_ppu_sm80_or_sm89"
             and any(
                 isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
                 and call.func.id == "is_pending_shared_read_cat" for call in ast.walk(node)
@@ -1371,7 +1371,7 @@ class SharedReadCatAdmissionTests(TestCase):
             "result": result,
             "pending_shared_read_cat": False,
             "TensorBox": lowering.TensorBox,
-            "is_ppu_sm89": is_ppu_sm89,
+            "is_ppu_sm80_or_sm89": is_ppu_sm80_or_sm89,
         }
         with (
             ppu_version(ppu),
@@ -1393,7 +1393,7 @@ class SharedReadCatAdmissionTests(TestCase):
         ("missing", "cuda:1", (8, 9), False),
         (None, "cuda:1", (8, 9), False),
         (False, "cuda:1", (8, 9), False),
-        ("test-ppu", "cuda:1", (8, 0), False),
+        ("test-ppu", "cuda:1", (8, 0), True),
         ("test-ppu", "cuda:1", (8, 6), False),
         ("test-ppu", "cuda:1", (8, 9), True),
         ("test-ppu", "cuda:1", (9, 0), False),
@@ -1412,7 +1412,7 @@ class SharedReadCatAdmissionTests(TestCase):
                 isinstance(node, ast.If)
                 and isinstance(node.test, ast.Call)
                 and isinstance(node.test.func, ast.Name)
-                and node.test.func.id == "is_ppu_sm89"
+                and node.test.func.id == "is_ppu_sm80_or_sm89"
                 and any(
                     isinstance(statement, ast.Call)
                     and isinstance(statement.func, ast.Name)
@@ -1444,7 +1444,7 @@ class SharedReadCatAdmissionTests(TestCase):
             "n": node,
             "result": result,
             "TensorBox": lowering.TensorBox,
-            "is_ppu_sm89": is_ppu_sm89,
+            "is_ppu_sm80_or_sm89": is_ppu_sm80_or_sm89,
         }
         with (
             ppu_version(ppu),
@@ -1493,7 +1493,8 @@ class SharedReadCatAdmissionTests(TestCase):
             torch.cuda, "get_device_capability", return_value=capability
         ) as query:
             self.assertEqual(
-                is_ppu_sm89(device), ppu == "test-ppu" and capability == (8, 9)
+                is_ppu_sm80_or_sm89(device),
+                ppu == "test-ppu" and capability in ((8, 9), (8, 0)),
             )
             if ppu == "test-ppu":
                 query.assert_called_once_with(device)
@@ -1507,7 +1508,7 @@ class SharedReadCatAdmissionTests(TestCase):
         with ppu_version("test-ppu"), config.patch(cpu_backend=backend), patch.object(
             torch.cuda, "get_device_capability"
         ) as query:
-            self.assertFalse(is_ppu_sm89(device))
+            self.assertFalse(is_ppu_sm80_or_sm89(device))
             query.assert_not_called()
 
     @parametrize("backend", ["cpp", "triton"])
@@ -1540,7 +1541,7 @@ class SharedReadCatAdmissionTests(TestCase):
         self.assertNotIn("no_fuse_with_reduction", vars(graph))
         query.assert_not_called()
 
-    def test_sm89_cast_without_pending_state(self):
+    def test_sm80_or_sm89_cast_without_pending_state(self):
         from torch._inductor import ppu_shared_read_cat
 
         x = lowering.TensorBox.create(
@@ -1572,7 +1573,7 @@ class SharedReadCatAdmissionTests(TestCase):
 
     @parametrize("ppu,capability", [
         ("missing", (8, 9)), (None, (8, 9)), (False, (8, 9)),
-        ("test-ppu", (8, 0)), ("test-ppu", (8, 6)),
+        ("test-ppu", (8, 6)),
         ("test-ppu", (9, 0)), ("test-ppu", (10, 0)),
     ])
     @parametrize("with_state", [False, True])
@@ -1610,7 +1611,7 @@ class SharedReadCatAdmissionTests(TestCase):
 
     @parametrize("ppu,capability,enabled", [
         ("missing", (8, 9), False), (None, (8, 9), False),
-        (False, (8, 9), False), ("test-ppu", (8, 0), False),
+        (False, (8, 9), False), ("test-ppu", (8, 0), True),
         ("test-ppu", (8, 6), False), ("test-ppu", (8, 9), True),
         ("test-ppu", (9, 0), False), ("test-ppu", (10, 0), False),
     ])
@@ -1655,7 +1656,7 @@ class SharedReadCatIsolationTests(TestCase):
     @requires_gpu_and_triton
     @parametrize("ppu,capability", [
         ("missing", (8, 9)), (None, (8, 9)), (False, (8, 9)),
-        ("test-ppu", (8, 0)), ("test-ppu", (8, 6)),
+        ("test-ppu", (8, 6)),
         ("test-ppu", (9, 0)), ("test-ppu", (10, 0)),
     ])
     def test_disabled_backend(self, device, ppu, capability):
@@ -1664,7 +1665,7 @@ class SharedReadCatIsolationTests(TestCase):
 
         graphs = []
         original_init = GraphLowering.__init__
-        original_gate = lowering.is_ppu_sm89
+        original_gate = lowering.is_ppu_sm80_or_sm89
 
         def record_init(graph, *args, **kwargs):
             original_init(graph, *args, **kwargs)
@@ -1691,13 +1692,13 @@ class SharedReadCatIsolationTests(TestCase):
                     ppu_version(ppu),
                     config.patch(realize_opcount_threshold=15),
                     patch.object(GraphLowering, "__init__", record_init),
-                    patch.object(lowering, "is_ppu_sm89", device_gate),
-                    patch.object(graph_module, "is_ppu_sm89", device_gate),
-                    patch.object(scheduler_module, "is_ppu_sm89", device_gate),
+                    patch.object(lowering, "is_ppu_sm80_or_sm89", device_gate),
+                    patch.object(graph_module, "is_ppu_sm80_or_sm89", device_gate),
+                    patch.object(scheduler_module, "is_ppu_sm80_or_sm89", device_gate),
                     forbid_shared_read_cat_import(),
                 ):
                     actual, code, kernels = SharedReadCatTests.compile_cat(self, fn, (x,))
-                    with patch.object(lowering, "is_ppu_sm89", return_value=False):
+                    with patch.object(lowering, "is_ppu_sm80_or_sm89", return_value=False):
                         expected, base_code, base_kernels = SharedReadCatTests.compile_cat(
                             self, fn, (x,)
                         )
@@ -1718,8 +1719,8 @@ class SharedReadCatKillSwitchTests(TestCase):
 
     def setUp(self):
         super().setUp()
-        if not HAS_GPU_AND_TRITON or not is_ppu_sm89(torch.device(DEVICE)):
-            self.skipTest("Shared-read cat optimization requires PPU SM89")
+        if not HAS_GPU_AND_TRITON or not is_ppu_sm80_or_sm89(torch.device(DEVICE)):
+            self.skipTest("Shared-read cat optimization requires PPU SM80/SM89")
         from torch._inductor import ppu_shared_read_cat
 
         self.shared_read_cat = ppu_shared_read_cat
