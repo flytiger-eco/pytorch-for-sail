@@ -136,7 +136,7 @@ efficient_attention_forward_cutlass_origin(
     TORCH_CHECK(query.size(0) == 1, "cu_seqlen only supports batch_size=1");
     TORCH_CHECK(max_seqlen_q_.has_value());
     max_seqlen_q = *max_seqlen_q_;
-    max_seqlen_k = 0;
+    max_seqlen_k = max_seqlen_k_.value_or(key.size(1));
     num_batches = seqstart_q->size(0) - 1;
   } else {
     max_seqlen_q = query.size(1);
@@ -207,8 +207,21 @@ efficient_attention_forward_cutlass_origin(
       "efficient_attention_forward_cutlass_origin (cutlass3): cu_seqlens + "
       "attention bias is not supported");
   if (seqlen_k.has_value()) {
-    CHECK_NOSPARSE_LASTCONTIGUOUS_CUDA(seqlen_k.value());
-    TORCH_CHECK(seqlen_k->scalar_type() == at::ScalarType::Int);
+    const auto& sk = seqlen_k.value();
+    TORCH_CHECK(
+        sk.dim() == 1,
+        "efficient_attention_forward_cutlass_origin (cutlass3): seqlen_k must "
+        "be a 1-D tensor, got dim=", sk.dim());
+    CHECK_NOSPARSE_LASTCONTIGUOUS_CUDA(sk);
+    TORCH_CHECK(
+        sk.scalar_type() == at::ScalarType::Int,
+        "efficient_attention_forward_cutlass_origin (cutlass3): seqlen_k must "
+        "be int32");
+    TORCH_CHECK(
+        sk.size(0) == num_batches,
+        "efficient_attention_forward_cutlass_origin (cutlass3): seqlen_k must "
+        "have one entry per batch (expected ", num_batches, ", got ",
+        sk.size(0), ")");
   }
 
   at::cuda::CUDAGuard device_guard(query.device());
@@ -239,7 +252,8 @@ efficient_attention_forward_cutlass_origin(
     auto gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(
         std::nullopt, at::cuda::detail::getDefaultCUDAGenerator());
     std::lock_guard<std::mutex> lock(gen->mutex_);
-    philox_state = gen->philox_cuda_state(B * num_heads * M * N);
+    philox_state = gen->philox_cuda_state(
+        num_batches * num_heads * max_seqlen_q * max_seqlen_k);
     if (in_capture_stream) {
       // The seed and offset will be populated by the kernel.
       seed_t = at::empty({}, at::dtype(at::kLong).device(device));
@@ -296,11 +310,11 @@ efficient_attention_forward_cutlass_origin(
     }
     if (bias.has_value()) {
       const auto& b = bias.value();
+      TORCH_CHECK(b.dim() == 4, "Bias expected in BMHK format");
       CHECK_NOSPARSE_LASTCONTIGUOUS_CUDA(b);
       TORCH_CHECK(
           b.scalar_type() == query.scalar_type(),
           "invalid dtype for bias - should match query's dtype");
-      TORCH_CHECK(b.dim() == 4, "Bias expected in BMHK format");
       TORCH_CHECK(
           b.size(0) == query.size(0),
           "attn_bias: wrong shape (batch dimension)");
@@ -425,19 +439,22 @@ mem_efficient_attention_backward_cutlass_origin(
     const std::optional<double> scale,
     std::optional<int64_t> num_splits_key,
     const std::optional<int64_t> window_size,
-    const bool shared_storage_dqdkdv) {
+    const bool shared_storage_dqdkdv,
+    const std::optional<at::Tensor>& seqlen_k) {
   if (!grad_out_.defined()) {
     return std::make_tuple(Tensor{}, Tensor{}, Tensor{}, Tensor{});
   }
   // This path is used when we directly call _efficient_attention_backward
   // from python. This is needed because SaveVariable automatically converts
   // std::optional to undefined tensor.
-  std::optional<Tensor> bias, cu_seqlens_q, cu_seqlens_k;
+  std::optional<Tensor> bias, cu_seqlens_q, cu_seqlens_k, seqlen_k_t;
   bias = kernel_bias.has_value() && !kernel_bias->defined() ? std::nullopt : kernel_bias;
   cu_seqlens_q = cu_seqlens_q_dummy.has_value() && !cu_seqlens_q_dummy->defined()
       ? std::nullopt : cu_seqlens_q_dummy;
   cu_seqlens_k = cu_seqlens_k_dummy.has_value() && !cu_seqlens_k_dummy->defined()
       ? std::nullopt : cu_seqlens_k_dummy;
+  seqlen_k_t = seqlen_k.has_value() && !seqlen_k->defined()
+      ? std::nullopt : seqlen_k;
 
   // ndim
   TORCH_CHECK(query.dim() == grad_out_.dim());
@@ -482,34 +499,41 @@ mem_efficient_attention_backward_cutlass_origin(
            query.scalar_type() == at::kFloat),
       "mem_efficient_attention_backward_cutlass_origin (cutlass3): only "
       "float16, bfloat16 and float32 are supported");
-  TORCH_CHECK(
-      query.size(3) == value.size(3),
-      "mem_efficient_attention_backward_cutlass_origin (cutlass3): head_dim "
-      "and head_dim_v must match");
-  int64_t const head_dim = query.size(3);
   bool const is_f32 = query.scalar_type() == at::kFloat;
+  int64_t const head_dim = query.size(3);
+  int64_t const head_dim_v = value.size(3);
+  if (!is_f32) {
+    TORCH_CHECK(
+        head_dim == head_dim_v,
+        "mem_efficient_attention_backward_cutlass_origin (cutlass3): head_dim "
+        "and head_dim_v must match");
+  }
   int64_t const kMaxHeadDim = is_f32 ? 128 : 256;
   int64_t const kHeadDimAlign = is_f32 ? 4 : 8;
-  TORCH_CHECK(
-      head_dim > 0 && head_dim <= kMaxHeadDim &&
-          (head_dim % kHeadDimAlign) == 0,
-      "mem_efficient_attention_backward_cutlass_origin (cutlass3): head_dim "
-      "must be a positive multiple of ", kHeadDimAlign, " and <= ",
-      kMaxHeadDim, " (got ", head_dim, ")");
-  bool const supported_head_dim = is_f32
-      ? (head_dim == 8 || head_dim == 16 || head_dim == 32 ||
-         head_dim == 64 || head_dim == 96 || head_dim == 128)
-      : (head_dim == 8 || head_dim == 16 || head_dim == 32 ||
-         head_dim == 64 || head_dim == 96 || head_dim == 128 ||
-         head_dim == 160 || head_dim == 192 || head_dim == 224 ||
-         head_dim == 256);
-  TORCH_CHECK(
-      supported_head_dim,
-      "mem_efficient_attention_backward_cutlass_origin (cutlass3): head_dim ",
-      head_dim, " is not supported (supported: ",
-      is_f32 ? "{8, 16, 32, 64, 96, 128}"
-             : "{8, 16, 32, 64, 96, 128, 160, 192, 224, 256}",
-      ")");
+  auto validate_head_dim = [&](int64_t dim, const char* name) {
+    TORCH_CHECK(
+        dim > 0 && dim <= kMaxHeadDim && (dim % kHeadDimAlign) == 0,
+        "mem_efficient_attention_backward_cutlass_origin (cutlass3): ", name,
+        " must be a positive multiple of ", kHeadDimAlign, " and <= ",
+        kMaxHeadDim, " (got ", dim, ")");
+    bool const supported = is_f32
+        ? (dim == 8 || dim == 16 || dim == 32 || dim == 64 || dim == 96 ||
+           dim == 128)
+        : (dim == 8 || dim == 16 || dim == 32 || dim == 64 || dim == 96 ||
+           dim == 128 || dim == 160 || dim == 192 || dim == 224 ||
+           dim == 256);
+    TORCH_CHECK(
+        supported,
+        "mem_efficient_attention_backward_cutlass_origin (cutlass3): ", name,
+        " ", dim, " is not supported (supported: ",
+        is_f32 ? "{8, 16, 32, 64, 96, 128}"
+               : "{8, 16, 32, 64, 96, 128, 160, 192, 224, 256}",
+        ")");
+  };
+  validate_head_dim(head_dim, "head_dim");
+  if (head_dim_v != head_dim) {
+    validate_head_dim(head_dim_v, "head_dim_v");
+  }
   TORCH_CHECK(
       custom_mask_type >= 0 && custom_mask_type < 3,
       "Invalid value for `custom_mask_type`");
@@ -552,6 +576,23 @@ mem_efficient_attention_backward_cutlass_origin(
     max_seqlen_q = query.size(1);
     max_seqlen_k = key.size(1);
   }
+  if (seqlen_k_t.has_value()) {
+    const auto& sk = seqlen_k_t.value();
+    TORCH_CHECK(
+        sk.dim() == 1,
+        "mem_efficient_attention_backward_cutlass_origin (cutlass3): seqlen_k "
+        "must be a 1-D tensor, got dim=", sk.dim());
+    CHECK_NOSPARSE_LASTCONTIGUOUS_CUDA(sk);
+    TORCH_CHECK(
+        sk.scalar_type() == at::ScalarType::Int,
+        "mem_efficient_attention_backward_cutlass_origin (cutlass3): seqlen_k "
+        "must be int32");
+    TORCH_CHECK(
+        sk.size(0) == num_batches,
+        "mem_efficient_attention_backward_cutlass_origin (cutlass3): seqlen_k "
+        "must have one entry per batch (expected ", num_batches, ", got ",
+        sk.size(0), ")");
+  }
 
   at::cuda::CUDAGuard device_guard(query.device());
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
@@ -567,6 +608,29 @@ mem_efficient_attention_backward_cutlass_origin(
           out.size(2) == nH && out.size(3) == Kv,
       "mem_efficient_attention_backward_cutlass_origin (cutlass3): out has "
       "wrong shape");
+  if (bias.has_value()) {
+    const auto& b = bias.value();
+    TORCH_CHECK(b.dim() == 4, "Bias expected in BMHK format");
+    CHECK_NOSPARSE_LASTCONTIGUOUS_CUDA(b);
+    TORCH_CHECK(
+        b.scalar_type() == query.scalar_type(),
+        "invalid dtype for bias - should match query's dtype");
+    TORCH_CHECK(
+        b.size(0) == query.size(0),
+        "attn_bias: wrong shape (batch dimension)");
+    TORCH_CHECK(
+        b.size(1) == query.size(2),
+        "attn_bias: wrong shape (head dimension)");
+    TORCH_CHECK(
+        b.size(2) == query.size(1),
+        "attn_bias: wrong shape (seqlenQ dimension)");
+    TORCH_CHECK(
+        b.size(3) == key.size(1),
+        "attn_bias: wrong shape (seqlenKV dimension)");
+    TORCH_CHECK(
+        b.stride(3) == 1,
+        "attn_bias: wrong alignment (last dimension must be contiguous)");
+  }
   at::Tensor grad_q, grad_k, grad_v, grad_bias;
   if (shared_storage_dqdkdv) {
     TORCH_CHECK(
@@ -602,6 +666,12 @@ mem_efficient_attention_backward_cutlass_origin(
     grad_bias = at::empty(sz, bias->options());
     grad_bias.zero_();
     grad_bias = grad_bias.slice(/*dim=*/-1, /*start=*/0, /*end=*/lastDim);
+  }
+  if (seqlen_k_t.has_value()) {
+    // Key/value blocks entirely beyond the effective seqlen_k return early in
+    // the dKV kernel without writing, so zero-init to keep their grad zero.
+    grad_k.zero_();
+    grad_v.zero_();
   }
 
   const bool use_dropout = std::fpclassify(dropout_p) != FP_ZERO;
@@ -674,29 +744,12 @@ mem_efficient_attention_backward_cutlass_origin(
   if (is_varlen) {
     p.cu_seqlens_q = cu_seqlens_q->const_data_ptr<int32_t>();
     p.cu_seqlens_k = cu_seqlens_k->const_data_ptr<int32_t>();
+    if (seqlen_k_t.has_value()) {
+      p.seqlen_k_ptr = seqlen_k_t->const_data_ptr<int32_t>();
+    }
   }
   if (bias.has_value()) {
     const auto& b = bias.value();
-    CHECK_NOSPARSE_LASTCONTIGUOUS_CUDA(b);
-    TORCH_CHECK(
-        b.scalar_type() == query.scalar_type(),
-        "invalid dtype for bias - should match query's dtype");
-    TORCH_CHECK(b.dim() == 4, "Bias expected in BMHK format");
-    TORCH_CHECK(
-        b.size(0) == query.size(0),
-        "attn_bias: wrong shape (batch dimension)");
-    TORCH_CHECK(
-        b.size(1) == query.size(2),
-        "attn_bias: wrong shape (head dimension)");
-    TORCH_CHECK(
-        b.size(2) == query.size(1),
-        "attn_bias: wrong shape (seqlenQ dimension)");
-    TORCH_CHECK(
-        b.size(3) == key.size(1),
-        "attn_bias: wrong shape (seqlenKV dimension)");
-    TORCH_CHECK(
-        b.stride(3) == 1,
-        "attn_bias: wrong alignment (last dimension must be contiguous)");
     p.bias_ptr = b.const_data_ptr();
     p.bias_strideB = b.stride(0);
     p.bias_strideH = b.stride(1);
@@ -776,6 +829,13 @@ mem_efficient_attention_backward_cutlass_origin(
           num_splits_key.value_or(1) <= 1,
           "Using `num_splits_key > 1` makes the algorithm non-deterministic, and pytorch's deterministic mode is enabled");
     }
+  }
+  if (num_splits_key.has_value()) {
+    TORCH_CHECK(
+        *num_splits_key >= 0 && *num_splits_key <= 1,
+        "mem_efficient_attention_backward_cutlass_origin (cutlass3): "
+        "`num_splits_key` must be 0 or 1 (split-K is not supported), got ",
+        *num_splits_key);
   }
 
   bool const preprocessed = query.scalar_type() == at::kHalf
@@ -1340,7 +1400,12 @@ mem_efficient_attention_backward_cutlass_origin(
     const std::optional<double> scale,
     std::optional<int64_t> num_splits_key,
     const std::optional<int64_t> window_size,
-    const bool shared_storage_dqdkdv){
+    const bool shared_storage_dqdkdv,
+    const std::optional<at::Tensor>& seqlen_k) {
+  TORCH_CHECK(
+      !(seqlen_k.has_value() && seqlen_k->defined()),
+      "mem_efficient_attention_backward_cutlass_origin: `seqlen_k` is only "
+      "supported by the cutlass3 backend");
   if (!grad_out_.defined()) {
     return std::make_tuple(Tensor{}, Tensor{}, Tensor{}, Tensor{});
   }
@@ -2002,7 +2067,8 @@ mem_efficient_attention_backward_cutlass_origin(
     const std::optional<double> scale,
     std::optional<int64_t> num_splits_key,
     const std::optional<int64_t> window_size,
-    const bool shared_storage_dqdkdv) {
+    const bool shared_storage_dqdkdv,
+    const std::optional<at::Tensor>& seqlen_k) {
   TORCH_CHECK_NOT_IMPLEMENTED(
       false,
       "mem_efficient_attention_backward_cutlass_origin: disabled in this build "

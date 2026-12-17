@@ -448,8 +448,12 @@ CUTLASS_DEVICE void fmha_fwd_device(FmhaFwdParams const& params, char* smem_raw)
     // row_sum are computed from the un-dropped scores (matching legacy).
     // Masked positions are already 0 and stay 0.
     if (params.use_dropout) {
-      uint64_t const offset_bh = rng_offset +
-          uint64_t(int64_t(bidb) * int64_t(params.num_heads) + int64_t(bidh));
+      // Match the legacy stream offset layout:
+      // (batch * num_heads + head) * seqlen_q * seqlen_k.
+      uint64_t const dropout_offset_bh = rng_offset +
+          (uint64_t(int64_t(bidb)) * uint64_t(params.num_heads) +
+           uint64_t(int64_t(bidh))) *
+              uint64_t(params.seqlen_q) * uint64_t(params.seqlen_k);
       #pragma unroll
       for (int mi = 0; mi < size<0>(tSrS_rowcol); ++mi) {
         #pragma unroll
@@ -457,7 +461,7 @@ CUTLASS_DEVICE void fmha_fwd_device(FmhaFwdParams const& params, char* smem_raw)
           int const row = row_base + int(get<0>(tScS_rowcol(mi, ni)));
           int const col = n_block * kBlockN + int(get<1>(tScS_rowcol(mi, ni)));
           float const z = fmha_dropout_z(
-              rng_seed, offset_bh, row, col,
+              rng_seed, dropout_offset_bh, row, col,
               params.dropout_keep_u8, params.dropout_scale);
           tSrS_rowcol(mi, ni) *= z;
         }
@@ -477,9 +481,11 @@ CUTLASS_DEVICE void fmha_fwd_device(FmhaFwdParams const& params, char* smem_raw)
           smem_tiled_copy_Q, smem_tiled_copy_V, smem_thr_copy_Q, smem_thr_copy_V,
           nullptr);
     } else {
-      Tensor tOrP_acc = convert_acc<Element>(tSrS);
+      constexpr int kAccNumel = decltype(size(tSrS))::value;
+      cutlass::Array<Element, kAccNumel> tOrP_acc_storage;
+      convert_acc<Element>(tSrS, tOrP_acc_storage);
       Tensor tOrP = make_tensor(
-          tOrP_acc.data(),
+          make_rmem_ptr<Element>(tOrP_acc_storage.data()),
           make_layout(get<0>(tSrQ.layout()), get<1>(tSrS.layout()), get<2>(tSrS.layout())));
 
       cp_async_wait<1>();

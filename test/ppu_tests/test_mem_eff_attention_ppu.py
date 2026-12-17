@@ -153,16 +153,22 @@ def _arb_philox(seed, subsequence, offset):
     return single(ctr, key)
 
 
-def _dropout_z(seed, offset, b, h, m, n, dropout_p, device):
+def _dropout_z(seed, offset, b, h, m, n, dropout_p, device,
+               stride_m=None, stride_n=None):
     """Reference Z[b, h, m, n] (keep * 1/(1-p) or 0) matching the kernel."""
     keep_u8 = int(math.floor((1.0 - dropout_p) * 255.0))
     scale = 1.0 / (1.0 - dropout_p) if dropout_p < 1.0 else 0.0
     z = torch.zeros(b, h, m, n, dtype=torch.float64, device=device)
     seed_off = seed & ((1 << 64) - 1)
     off0 = offset & ((1 << 64) - 1)
+    # Legacy stream offset layout: (batch * num_heads + head) * M * N, where
+    # M/N are the max sequence lengths (dense: m/n, varlen: max_q/max_k).
+    stride_m = m if stride_m is None else stride_m
+    stride_n = n if stride_n is None else stride_n
     for bi in range(b):
         for hi in range(h):
-            off_bh = (off0 + bi * h + hi) & ((1 << 64) - 1)
+            off_bh = (off0 + (bi * h + hi) * stride_m * stride_n) & (
+                (1 << 64) - 1)
             for r in range(m):
                 for c in range(n):
                     subseq = ((c & 0xFFFFFFFF) << 32) | (r & 0xFFFFFFFF)
@@ -201,12 +207,13 @@ def _run_forward(q, k, v, bias=None, cu_q=None, cu_k=None, max_q=None, max_k=Non
 def _run_backward(grad_out, q, k, v, bias, out, lse, seed_t, offset_t,
                   cu_q=None, cu_k=None, max_q=0, max_k=0, mask_type=0,
                   scale=None, num_splits_key=None, shared_storage_dqdkdv=False,
-                  dropout_p=0.0, bias_requires_grad=False, window_size=None):
+                  dropout_p=0.0, bias_requires_grad=False, window_size=None,
+                  seqlen_k=None):
     return torch.ops.aten._efficient_attention_backward(
         grad_out, q, k, v, bias, out, cu_q, cu_k, max_q, max_k, lse,
         dropout_p, seed_t, offset_t, mask_type, bias_requires_grad,
         scale=scale, num_splits_key=num_splits_key, window_size=window_size,
-        shared_storage_dqdkdv=shared_storage_dqdkdv)
+        shared_storage_dqdkdv=shared_storage_dqdkdv, seqlen_k=seqlen_k)
 
 
 class TestMemEffCutlass3Forward(unittest.TestCase):
@@ -965,8 +972,9 @@ class TestMemEffCutlass3Dropout(unittest.TestCase):
                 qs, qe = int(cu_q[bi]), int(cu_q[bi + 1])
                 ks, ke = int(cu_k[bi]), int(cu_k[bi + 1])
                 m_i, n_i = qe - qs, ke - ks
-                z_i = _dropout_z(seed, offset + bi * h, 1, h, m_i, n_i, p,
-                                 DEVICE)
+                z_i = _dropout_z(seed, offset + bi * h * max_q * max_k,
+                                 1, h, m_i, n_i, p, DEVICE,
+                                 stride_m=max_q, stride_n=max_k)
                 qb, kb, vb = q[:, qs:qe], k[:, ks:ke], v[:, ks:ke]
                 gob = grad_out[:, qs:qe]
                 ref_out, ref_lse = _ref_forward(qb, kb, vb, None, mask_type,
@@ -1147,9 +1155,28 @@ class TestMemEffCutlass3Features(unittest.TestCase):
             tag = f"seqlen_k dtype={dtype} mask={mask_type}"
             self.assertEqual(int(mq), max_q, tag)
             self.assertEqual(int(mk), max_k, tag)
+            grad_out = torch.randn_like(out)
+            dq, dk, dv, _ = _run_backward(
+                grad_out, q, k, v, None, out, lse, seed_t, offset_t,
+                cu_q, cu_k, max_q, max_k, mask_type, scale, seqlen_k=sk)
+            torch.cuda.synchronize()
+            # Autograd path: exercises the derivatives.yaml seqlen_k forwarding.
+            qa = q.detach().clone().requires_grad_(True)
+            ka = k.detach().clone().requires_grad_(True)
+            va = v.detach().clone().requires_grad_(True)
+            autograd_out, _, _, _, _, _ = _run_forward(
+                qa, ka, va, None, cu_q, cu_k, max_q, max_k, mask_type, scale,
+                seqlen_k=sk)
+            ga_q, ga_k, ga_v = torch.autograd.grad(
+                autograd_out, (qa, ka, va), grad_out)
+            torch.cuda.synchronize()
+            for name, a, b_ in (("dq", dq, ga_q), ("dk", dk, ga_k),
+                                ("dv", dv, ga_v)):
+                self.assertTrue(torch.equal(a, b_),
+                                f"{tag} autograd {name} differs from direct")
             for bi in range(b):
                 qs, qe = int(cu_q[bi]), int(cu_q[bi + 1])
-                ks = int(cu_k[bi])
+                ks, ke = int(cu_k[bi]), int(cu_k[bi + 1])
                 n_i = seq_lens_k[bi]
                 qb = q[:, qs:qe]
                 kb = k[:, ks:ks + n_i]
@@ -1166,6 +1193,102 @@ class TestMemEffCutlass3Features(unittest.TestCase):
                 ).abs().max().item()
                 self.assertLessEqual(
                     lse_err, LSE_ATOL, f"{tag} b={bi} lse_err={lse_err}")
+                # Backward: valid prefix matches the reference, and rows
+                # beyond the effective seqlen_k have zero gradients.
+                gob = grad_out[:, qs:qe]
+                ref_dq, ref_dk, ref_dv = _ref_backward(
+                    qb, kb, vb, gob, None, mask_type, scale)
+                dq_err = (
+                    dq[:, qs:qe].transpose(1, 2).double() - ref_dq
+                ).abs().max().item()
+                self.assertLessEqual(
+                    dq_err, BWD_ATOL, f"{tag} b={bi} dq_err={dq_err}")
+                if n_i > 0:
+                    dk_err = (
+                        dk[:, ks:ks + n_i].transpose(1, 2).double() - ref_dk
+                    ).abs().max().item()
+                    self.assertLessEqual(
+                        dk_err, BWD_ATOL, f"{tag} b={bi} dk_err={dk_err}")
+                    dv_err = (
+                        dv[:, ks:ks + n_i].transpose(1, 2).double() - ref_dv
+                    ).abs().max().item()
+                    self.assertLessEqual(
+                        dv_err, BWD_ATOL, f"{tag} b={bi} dv_err={dv_err}")
+                if ke > ks + n_i:
+                    self.assertTrue(
+                        bool((dk[:, ks + n_i:ke] == 0).all().item()),
+                        f"{tag} b={bi} dk tail not zero")
+                    self.assertTrue(
+                        bool((dv[:, ks + n_i:ke] == 0).all().item()),
+                        f"{tag} b={bi} dv tail not zero")
+
+    def test_varlen_seqlen_k_validation(self):
+        # seqlen_k must be a 1-D int32 tensor with one entry per batch.
+        h, d = 2, 64
+        dtype = torch.float16
+        torch.manual_seed(842)
+        scale = 1.0 / math.sqrt(d)
+        lens_q = [9, 17, 5]
+        lens_k = [13, 19, 7]
+        max_q, max_k = max(lens_q), max(lens_k)
+        cu_q = torch.tensor([0] + list(itertools.accumulate(lens_q)),
+                            dtype=torch.int32, device=DEVICE)
+        cu_k = torch.tensor([0] + list(itertools.accumulate(lens_k)),
+                            dtype=torch.int32, device=DEVICE)
+        q = torch.randn(1, sum(lens_q), h, d, device=DEVICE, dtype=dtype)
+        k = torch.randn(1, sum(lens_k), h, d, device=DEVICE, dtype=dtype)
+        v = torch.randn(1, sum(lens_k), h, d, device=DEVICE, dtype=dtype)
+        out, lse, seed_t, offset_t, _, _ = _run_forward(
+            q, k, v, None, cu_q, cu_k, max_q, max_k, 0, scale)
+        torch.cuda.synchronize()
+        grad_out = torch.randn_like(out)
+        bad_2d = torch.ones((3, 1), dtype=torch.int32, device=DEVICE)
+        bad_len = torch.ones(2, dtype=torch.int32, device=DEVICE)
+        for sk in (bad_2d, bad_len):
+            with self.assertRaisesRegex(RuntimeError, "seqlen_k"):
+                _run_forward(q, k, v, None, cu_q, cu_k, max_q, max_k, 0,
+                             scale, seqlen_k=sk)
+            with self.assertRaisesRegex(RuntimeError, "seqlen_k"):
+                _run_backward(
+                    grad_out, q, k, v, None, out, lse, seed_t, offset_t,
+                    cu_q, cu_k, max_q, max_k, 0, scale, seqlen_k=sk)
+
+        # Dense inputs also validate rank/length when seqlen_k is provided.
+        qd = torch.randn(1, 9, h, d, device=DEVICE, dtype=dtype)
+        kd = torch.randn(1, 13, h, d, device=DEVICE, dtype=dtype)
+        vd = torch.randn(1, 13, h, d, device=DEVICE, dtype=dtype)
+        with self.assertRaisesRegex(RuntimeError, "seqlen_k"):
+            _run_forward(qd, kd, vd, seqlen_k=bad_2d)
+        with self.assertRaisesRegex(RuntimeError, "seqlen_k"):
+            _run_forward(qd, kd, vd, seqlen_k=bad_len)
+
+    def test_invalid_bias_validation(self):
+        b, h, m, n, d = 1, 2, 17, 33, 64
+        dtype = torch.float16
+        torch.manual_seed(843)
+        scale = 1.0 / math.sqrt(d)
+        q = torch.randn(b, m, h, d, device=DEVICE, dtype=dtype)
+        k = torch.randn(b, n, h, d, device=DEVICE, dtype=dtype)
+        v = torch.randn(b, n, h, d, device=DEVICE, dtype=dtype)
+        out, lse, seed_t, offset_t, _, _ = _run_forward(
+            q, k, v, None, None, None, None, None, 0, scale)
+        torch.cuda.synchronize()
+        grad_out = torch.randn_like(out)
+        bad_biases = (
+            torch.ones((), device=DEVICE, dtype=dtype),
+            torch.ones((b, h, m), device=DEVICE, dtype=dtype),
+        )
+        for bad in bad_biases:
+            for bias_requires_grad in (False, True):
+                with self.assertRaisesRegex(
+                        RuntimeError, "Bias expected in BMHK format"):
+                    _run_backward(
+                        grad_out, q, k, v, bad, out, lse, seed_t, offset_t,
+                        None, None, m, n, 0, scale,
+                        bias_requires_grad=bias_requires_grad)
+            with self.assertRaisesRegex(
+                    RuntimeError, "Bias expected in BMHK format"):
+                _run_forward(q, k, v, bad, None, None, None, None, 0, scale)
 
     def test_empty_and_zero_seqlen(self):
         for dtype in DTYPES:
@@ -1296,7 +1419,8 @@ class TestMemEffCutlass3Features(unittest.TestCase):
                     err, F32_BWD_ATOL, f"f32 varlen b={bi} {name}_err={err}")
 
     def test_f32_head_dim_v_mismatch(self):
-        # Forward supports head_dim_v != head_dim for f32 (used by nested SDPA).
+        # Forward and backward support head_dim_v != head_dim for f32 (used by
+        # nested SDPA).
         b, h, m, n = 1, 2, 33, 65
         for head_dim, head_dim_v in ((64, 32), (64, 96), (128, 64),
                                      (32, 96), (8, 16)):
@@ -1324,6 +1448,48 @@ class TestMemEffCutlass3Features(unittest.TestCase):
             ).abs().max().item()
             self.assertLessEqual(lse_err, F32_LSE_ATOL,
                                  f"{tag} lse_err={lse_err}")
+
+            # Backward reference.
+            grad_out = torch.randn_like(out)
+            dq, dk, dv, db = _run_backward(
+                grad_out, q, k, v, None, out, lse, seed_t, offset_t,
+                None, None, m, n, 0, scale)
+            torch.cuda.synchronize()
+            self.assertEqual(tuple(dq.shape), (b, m, h, head_dim), tag)
+            self.assertEqual(tuple(dk.shape), (b, n, h, head_dim), tag)
+            self.assertEqual(tuple(dv.shape), (b, n, h, head_dim_v), tag)
+            self.assertTrue(db is None or not db.defined(), tag)
+            ref_dq, ref_dk, ref_dv = _ref_backward(
+                q, k, v, grad_out, None, 0, scale)
+            for name, got, ref in (("dq", dq, ref_dq), ("dk", dk, ref_dk),
+                                   ("dv", dv, ref_dv)):
+                err = (
+                    got.transpose(1, 2).double() - ref
+                ).abs().max().item()
+                self.assertLessEqual(err, F32_BWD_ATOL,
+                                     f"{tag} {name}_err={err}")
+
+            # Autograd path.
+            qa = q.detach().clone().requires_grad_(True)
+            ka = k.detach().clone().requires_grad_(True)
+            va = v.detach().clone().requires_grad_(True)
+            aout, _, _, _, _, _ = _run_forward(
+                qa, ka, va, None, None, None, None, None, 0, scale)
+            ga_q, ga_k, ga_v = torch.autograd.grad(aout, (qa, ka, va),
+                                                   grad_out)
+            torch.cuda.synchronize()
+            for name, a, r in (("dq", ga_q, dq), ("dk", ga_k, dk),
+                               ("dv", ga_v, dv)):
+                self.assertTrue(torch.equal(a, r),
+                                f"{tag} autograd {name} differs")
+
+        # 16-bit kernels still require head_dim == head_dim_v.
+        for dtype in DTYPES:
+            q = torch.randn(b, m, h, 64, device=DEVICE, dtype=dtype)
+            k = torch.randn(b, n, h, 64, device=DEVICE, dtype=dtype)
+            v = torch.randn(b, n, h, 32, device=DEVICE, dtype=dtype)
+            with self.assertRaisesRegex(RuntimeError, "head_dim"):
+                _run_forward(q, k, v)
 
     def test_f32_sdpa_forward_backward(self):
         b, h, m, n, d = 1, 2, 33, 65, 64
@@ -1380,7 +1546,7 @@ class TestMemEffCutlass3Features(unittest.TestCase):
                 grad_out, q, k, v, bias, out, lse, seed_t, offset_t,
                 None, None, m, n, 1, scale, bias_requires_grad=True)
             torch.cuda.synchronize()
-            for splits in (0, 1, 2, 4, 8):
+            for splits in (0, 1):
                 got = _run_backward(
                     grad_out, q, k, v, bias, out, lse, seed_t, offset_t,
                     None, None, m, n, 1, scale, num_splits_key=splits,
@@ -1390,6 +1556,13 @@ class TestMemEffCutlass3Features(unittest.TestCase):
                     self.assertTrue(
                         torch.equal(x, y),
                         f"dtype={dtype} splits={splits} {name} differ")
+            # split-K is not implemented: values other than 0/1 are rejected.
+            for splits in (2, 4, 8, -1):
+                with self.assertRaisesRegex(RuntimeError, "num_splits_key"):
+                    _run_backward(
+                        grad_out, q, k, v, bias, out, lse, seed_t, offset_t,
+                        None, None, m, n, 1, scale, num_splits_key=splits,
+                        bias_requires_grad=True)
 
     def test_deterministic_mode(self):
         b, h, m, n, d = 1, 2, 17, 33, 64
@@ -1416,14 +1589,20 @@ class TestMemEffCutlass3Features(unittest.TestCase):
             torch.use_deterministic_algorithms(True, warn_only=True)
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
-                res = _run_backward(
-                    grad_out, q, k, v, None, out, lse, seed_t, offset_t,
-                    None, None, m, n, 0, scale, num_splits_key=2)
-            torch.cuda.synchronize()
+                # In warn_only mode the deterministic warning is emitted, then
+                # the unsupported num_splits_key check still rejects > 1.
+                with self.assertRaisesRegex(RuntimeError, "num_splits_key"):
+                    _run_backward(
+                        grad_out, q, k, v, None, out, lse, seed_t, offset_t,
+                        None, None, m, n, 0, scale, num_splits_key=2)
             msgs = [str(w.message) for w in caught]
             if msgs:
                 self.assertTrue(
                     any("non-deterministic" in m for m in msgs), msgs)
+            res = _run_backward(
+                grad_out, q, k, v, None, out, lse, seed_t, offset_t,
+                None, None, m, n, 0, scale)
+            torch.cuda.synchronize()
             self.assertTrue(all(t.is_cuda for t in res[:3]))
         finally:
             torch.use_deterministic_algorithms(False)
