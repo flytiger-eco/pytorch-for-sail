@@ -200,14 +200,12 @@ file(GLOB native_transformers_hip_cpp CONFIGURE_DEPENDS "native/transformers/hip
 file(GLOB native_transformers_xpu_cpp CONFIGURE_DEPENDS "native/transformers/xpu/*.cpp")
 file(GLOB native_quantized_cudnn_hip_cpp CONFIGURE_DEPENDS "native/quantized/cudnn/hip/*.cpp")
 file(GLOB native_utils_cpp CONFIGURE_DEPENDS "native/utils/*.cpp")
-file(GLOB flash_attention_cuda_kernels_cu CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/third_party/flash-attention/csrc/flash_attn/src/*.cu)
-# Flash attention C++ sources
-if(USE_PPU)
-  file(GLOB flash_attention_cuda_cpp CONFIGURE_DEPENDS
-      "${PROJECT_SOURCE_DIR}/third_party/flash-attention/csrc/flash_attn/src/*.cpp"
-      "${PROJECT_SOURCE_DIR}/third_party/flash-attention/csrc/flash_attn/flash_api.cpp"
-  )
-else()
+# Flash attention sources (non-PPU only; under USE_PPU the FA kernels and
+# flash_api.cpp are built as libflash_attention_ppu.so by
+# cmake/ppu_flash_attention.cmake, included from caffe2/CMakeLists.txt)
+if(NOT USE_PPU)
+  file(GLOB flash_attention_cuda_kernels_cu CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/third_party/flash-attention/csrc/flash_attn/src/*.cu)
+  # Flash attention C++ sources
   file(GLOB flash_attention_cuda_cpp CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/third_party/flash-attention/csrc/flash_attn/src/*.cpp)
   file(GLOB native_flash_attn_api_cpp CONFIGURE_DEPENDS "native/transformers/cuda/flash_attn/flash_api.cpp")
 endif()
@@ -368,14 +366,9 @@ endif()
 file(GLOB mem_eff_attention_cuda_cu CONFIGURE_DEPENDS "native/transformers/cuda/mem_eff_attention/*.cu")
 file(GLOB mem_eff_attention_cuda_cpp CONFIGURE_DEPENDS "native/transformers/cuda/mem_eff_attention/*.cpp")
 
-# PPU FA v2.7.2 lacks function definitions for hdim224, so compilation is disabled.
-# The open-source version has the same issue.
-if(USE_PPU)
-  file(GLOB hdim224_kernels_cu ${PROJECT_SOURCE_DIR}/third_party/flash-attention/csrc/flash_attn/src/*hdim224*.cu)
-  list(REMOVE_ITEM flash_attention_cuda_kernels_cu ${hdim224_kernels_cu})
-endif()
-
-if(USE_CUDA AND (USE_FLASH_ATTENTION OR USE_MEM_EFF_ATTENTION))
+# PPU: the hdim224 exclusion and the FA kernel build moved to
+# cmake/ppu_flash_attention.cmake (libflash_attention_ppu.so).
+if(USE_CUDA AND (USE_FLASH_ATTENTION OR USE_MEM_EFF_ATTENTION) AND NOT USE_PPU)
   add_library(flash_attention OBJECT EXCLUDE_FROM_ALL ${flash_attention_cuda_kernels_cu} ${flash_attention_cuda_cpp})
 
   target_include_directories(flash_attention SYSTEM PUBLIC
@@ -398,14 +391,14 @@ endif()
 
 if(USE_FLASH_ATTENTION)
   if(USE_PPU)
-    list(APPEND native_transformers_cuda_cu ${flash_attention_cuda_cu})
-    list(APPEND native_transformers_cuda_cu ${flash_attention_cuda_kernels_cu})
-    list(APPEND native_transformers_cuda_cpp ${flash_attention_cuda_cpp})
+    # PPU: FA kernels + flash_api.cpp compile into libflash_attention_ppu.so
+    # (cmake/ppu_flash_attention.cmake); nothing FA-related enters the
+    # torch_cuda source lists here.
   else()
     list(APPEND native_transformers_cuda_cpp ${native_flash_attn_api_cpp})
+    list(APPEND FLASH_ATTENTION_CUDA_SOURCES ${flash_attention_cuda_kernels_cu})
+    list(APPEND ATen_ATTENTION_KERNEL_SRCS ${flash_attention_cuda_kernels_cu})
   endif()
-  list(APPEND FLASH_ATTENTION_CUDA_SOURCES ${flash_attention_cuda_cu} ${flash_attention_cuda_kernels_cu})
-  list(APPEND ATen_ATTENTION_KERNEL_SRCS ${flash_attention_cuda_kernels_cu})
 
   list(APPEND native_transformers_hip_hip ${flash_attention_hip_hip})
   list(APPEND native_transformers_hip_hip ${flash_attention_hip_aot_hip})
@@ -453,6 +446,15 @@ if(USE_PPU AND USE_MEM_EFF_ATTENTION)
       link_directories(${XFORMERS_PPU_LIB_PATHS})
     endif()
   endif()
+endif()
+
+# PPU: Link the FA shared library to ATen CUDA (xformers_ppu pattern).
+# The flash_attention_ppu target itself is defined later, by
+# cmake/ppu_flash_attention.cmake included near the end of
+# caffe2/CMakeLists.txt; CMake resolves target names at generate time, so
+# appending the plain name here is safe (no TARGET guard possible yet).
+if(USE_PPU AND USE_FLASH_ATTENTION)
+  list(APPEND ATen_CUDA_DEPENDENCY_LIBS flash_attention_ppu)
 endif()
 
 # MSLK
