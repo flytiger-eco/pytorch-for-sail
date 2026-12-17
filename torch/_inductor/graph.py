@@ -111,7 +111,7 @@ from .utils import (
     get_donated_idxs,
     get_sympy_Expr_dtype,
     GraphPartitionMap,
-    is_ppu_sm89,
+    is_ppu_sm80_or_sm89,
     is_same_tensor,
     maybe_get_suppress_shape_guards_ctx,
     normalize_name,
@@ -1943,7 +1943,7 @@ class GraphLowering(torch.fx.Interpreter):
                 debug("")
                 result = super().run_node(n)
 
-            if is_ppu_sm89(
+            if is_ppu_sm80_or_sm89(
                 result.get_device() if isinstance(result, TensorBox) else None
             ):
                 from .ppu_shared_read_cat import clear_pending_cat
@@ -2132,7 +2132,7 @@ class GraphLowering(torch.fx.Interpreter):
                 result.mark_reuse(len(n.users))
 
             pending_shared_read_cat = False
-            if is_ppu_sm89(
+            if is_ppu_sm80_or_sm89(
                 result.get_device() if isinstance(result, TensorBox) else None
             ):
                 from .ppu_shared_read_cat import is_pending_shared_read_cat

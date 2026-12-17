@@ -1977,11 +1977,13 @@ def using_b200() -> bool:
     return device_properties.major == 10
 
 
-def is_ppu_sm89(device: torch.device | None) -> bool:
+def is_ppu_sm80_or_sm89(device: torch.device | None) -> bool:
+    # Admits PPU SM89 (M890, capability 8.9) and SM80 (ZW810E, capability 8.0);
+    # both validated with the ON/OFF bitwise battery and A/B benchmarks.
     return bool(getattr(torch.version, "ppu", None)) and (
         device is not None
         and device.type == "cuda"
-        and torch.cuda.get_device_capability(device) == (8, 9)
+        and torch.cuda.get_device_capability(device) in ((8, 9), (8, 0))
     )
 
 

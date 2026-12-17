@@ -1,4 +1,4 @@
-"""Shared-read cat hooks; callers gate on the actual PPU SM89 device before importing."""
+"""Shared-read cat hooks; callers gate on the actual PPU SM80/SM89 device before importing."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
 
 # Set PYTORCH_DISABLE_PPU_SHARED_READ_CAT_OPT=1 before importing torch to restore
-# the pre-optimization cat behavior on PPU SM89.
+# the pre-optimization cat behavior on PPU SM80/SM89.
 _PPU_SHARED_READ_CAT_OPT_DISABLED = (
     os.environ.get("PYTORCH_DISABLE_PPU_SHARED_READ_CAT_OPT") == "1"
 )
