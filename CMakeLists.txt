@@ -980,11 +980,6 @@ cmake_dependent_option(
   Will be disabled if not supported by the platform" ON
   "USE_CUDA OR USE_ROCM" OFF)
 
-option(
-  PPU_MEM_EFF_CUTLASS3
-  "Build the CUTLASS 3-style PPU mem_eff_attention kernels (cutlass3/)"
-  ON)
-
 #
 # Cannot be put into Dependencies.cmake due circular dependency:
 # USE_FLASH_ATTENTION -> USE_ROCM -> Dependencies.cmake -> aotriton.cmake
