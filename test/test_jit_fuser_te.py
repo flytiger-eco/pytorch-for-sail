@@ -2385,14 +2385,15 @@ class TestTEFuser(JitTestCase):
                 def fn(a, b):
                     return torch.cat([a, b, a + b], dim=-1)
 
-            scripted = torch.jit.script(fn)
             for shape in ((2, 0, 4), (2, 4, 0)):
+                scripted = torch.jit.script(fn)
                 a = torch.empty(shape, dtype=dtype, device="cuda")
                 b = torch.empty(shape, dtype=dtype, device="cuda")
                 for _ in range(3):
                     out = scripted(a, b)
                     self.assertEqual(out.dtype, dtype)
                     self.assertEqual(out.shape, (shape[0], shape[1], shape[2] * 3))
+                self.assertAllFused(scripted.graph_for(a, b))
 
     def test_adaptive_avg_pool2d(self):
         # TODO: once the adaptive_avg_pool2d is available in OpInfo DB, this
