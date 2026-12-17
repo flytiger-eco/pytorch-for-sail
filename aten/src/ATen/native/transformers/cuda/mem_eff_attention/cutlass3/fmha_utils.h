@@ -108,16 +108,16 @@ CUTLASS_DEVICE auto convert_layout_acc_rowcol(Layout0 acc_layout) {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-template <typename To_type, typename Engine, typename Layout>
-inline __device__ auto convert_acc(Tensor<Engine, Layout> const& tensor) {
+template <typename To_type, int Numel, typename Engine, typename Layout>
+inline __device__ void convert_acc(
+    Tensor<Engine, Layout> const& tensor,
+    cutlass::Array<To_type, Numel>& out) {
   using From_type = typename Engine::value_type;
   if constexpr (std::is_same_v<To_type, From_type>) {
-    return tensor;
+    out = *reinterpret_cast<const cutlass::Array<From_type, Numel>*>(tensor.data());
   } else {
-    constexpr int numel = decltype(size(tensor))::value;
-    NumericArrayConverterPPU<To_type, From_type, numel> convert_op;
-    auto frag = convert_op(*reinterpret_cast<const cutlass::Array<From_type, numel>*>(tensor.data()));
-    return make_tensor(make_rmem_ptr<To_type>(&frag), tensor.layout());
+    NumericArrayConverterPPU<To_type, From_type, Numel> convert_op;
+    out = convert_op(*reinterpret_cast<const cutlass::Array<From_type, Numel>*>(tensor.data()));
   }
 }
 

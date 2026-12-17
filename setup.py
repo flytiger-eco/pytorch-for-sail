@@ -2063,7 +2063,8 @@ def main() -> None:
         cutlass_root = os.path.join(patch_root, "cutlass")
         # third_party/cutlass is the ACTLIZE fork (branch v1.0.0): it stays a
         # cudafy conversion target (third_party/cutlass/include plus the nested
-        # tools/util/include sibling, see the USE_FLASH_ATTENTION branch below).
+        # tools/util/include sibling), converted unconditionally below so
+        # builds without flash-attention still get converted CUTLASS headers.
         if not os.path.exists(cutlass_root):
             raise _missing_submodule_error(torch_root, "third_party/cutlass")
 
@@ -2075,6 +2076,33 @@ def main() -> None:
         # actlize 1.0.0 natively declares platform::numeric_limits<half_t /
         # bfloat16_t>; forcing the old patch would duplicate them.
 
+        cutlass_include_root = os.path.join(cutlass_root, "include")
+        if not os.path.exists(cutlass_include_root):
+            raise _missing_submodule_error(torch_root, "third_party/cutlass")
+
+        # ACTLIZE conversion for third_party/cutlass/include (actlize
+        # v1.0.0): the general engine also reaches the tools/util/include
+        # sibling in the same pass. Kept as its own stamped step, like FA
+        # and FFA. Runs independently of USE_FLASH_ATTENTION so that a
+        # CUTLASS3 mem_eff_attention-only build also gets converted headers.
+        cutlass_canaries = [
+            os.path.join(cutlass_include_root, "cutlass", "bfloat16.h"),
+            os.path.join(cutlass_include_root, "cute", "config.hpp"),
+        ]
+        if cudafy_stamp_hit(
+            torch_root, "actlize", [cutlass_root], [], cutlass_canaries
+        ):
+            print(
+                "cudafy stamp hit: actlize already converted, "
+                "skip restore/convert"
+            )
+        else:
+            _restore_pristine(cutlass_root)
+            run_cudafy_once(torch_root, "actlize", "v1.0.0", cutlass_include_root)
+            write_cudafy_stamp(
+                torch_root, "actlize", [cutlass_root], [], cutlass_canaries
+            )
+
         use_fa = os.environ.get("USE_FLASH_ATTENTION")
         if use_fa in ["True", "1", "TRUE"]:
             fa_root = os.path.join(patch_root, "flash-attention")
@@ -2085,32 +2113,6 @@ def main() -> None:
             if not os.path.exists(fa_actlize_include_root):
                 raise _missing_submodule_error(
                     torch_root, "third_party/flash-attention/csrc/actlize"
-                )
-
-            cutlass_include_root = os.path.join(cutlass_root, "include")
-            if not os.path.exists(cutlass_include_root):
-                raise _missing_submodule_error(torch_root, "third_party/cutlass")
-
-            # ACTLIZE conversion for third_party/cutlass/include (actlize
-            # v1.0.0): the general engine also reaches the tools/util/include
-            # sibling in the same pass. Kept as its own stamped step, like FA
-            # and FFA.
-            cutlass_canaries = [
-                os.path.join(cutlass_include_root, "cutlass", "bfloat16.h"),
-                os.path.join(cutlass_include_root, "cute", "config.hpp"),
-            ]
-            if cudafy_stamp_hit(
-                torch_root, "actlize", [cutlass_root], [], cutlass_canaries
-            ):
-                print(
-                    "cudafy stamp hit: actlize already converted, "
-                    "skip restore/convert"
-                )
-            else:
-                _restore_pristine(cutlass_root)
-                run_cudafy_once(torch_root, "actlize", "v1.0.0", cutlass_include_root)
-                write_cudafy_stamp(
-                    torch_root, "actlize", [cutlass_root], [], cutlass_canaries
                 )
 
             fa_patch_file = os.path.join(
