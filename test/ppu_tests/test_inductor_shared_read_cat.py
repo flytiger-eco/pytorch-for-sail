@@ -805,6 +805,68 @@ class SharedReadCatTests(TestCase):
             torch.autograd.grad(expected, x, grad),
         )
 
+    @requires_gpu_and_triton
+    def test_nonterminal_extern_consumer(self):
+        # Non-terminal cat feeding extern kernels (mm/addmm/bmm/...) must hit:
+        # extern consumers materialize a contiguous buffer anyway, so the
+        # horizontal slice-writer fusion is pure win. Pointwise/reduction
+        # consumers stay rejected (baseline can fuse them vertically).
+        x = T(64, 128)
+        w = T(256, 64)
+        w2 = T(256, 64)
+        bias = T(64)
+
+        def cat_mm(x, w):
+            return torch.cat((x * 2, x + 1), -1) @ w
+
+        def cat_addmm(x, w, bias):
+            return torch.addmm(bias, torch.cat((x * 2, x + 1), -1), w)
+
+        def cat_multi_mm(x, w, w2):
+            z = torch.cat((x * 2, x + 1), -1)
+            return z @ w + z @ w2
+
+        hit_cases = [
+            ("cat_mm", cat_mm, (x, w)),
+            ("cat_addmm", cat_addmm, (x, w, bias)),
+            ("cat_multi_mm", cat_multi_mm, (x, w, w2)),
+        ]
+        for name, fn, args in hit_cases:
+            with self.subTest(name=name):
+                result, code, kernels = self.compile_cat(fn, args)
+                reference, _, _ = self.compile_cat(fn, args, force_pointwise=True)
+                self.assertEqual(kernels, 1)
+                self.assertEqual(code.count("tl.store("), 2)
+                self.assert_same_bits(result, reference)
+
+        miss_cases = [
+            # reduction consumer: baseline vertical fusion may win
+            ("cat_reduce", lambda x: torch.cat((x * 2, x + 1), -1).sum(-1), (x,)),
+            # mixed extern + pointwise consumers: not all users extern/output
+            (
+                "cat_mixed_users",
+                lambda x, w: (
+                    (z := torch.cat((x * 2, x + 1), -1)) @ w,
+                    z.cos(),
+                ),
+                (x, w),
+            ),
+        ]
+        original = self.shared_read_cat._cat_inputs_share_read
+        for name, fn, args in miss_cases:
+            with self.subTest(name=name):
+                decisions = []
+
+                def record(inputs):
+                    decision = original(inputs)
+                    decisions.append(decision)
+                    return decision
+
+                with patch.object(self.shared_read_cat, "_cat_inputs_share_read", record):
+                    result, _, _ = self.compile_cat(fn, args)
+                self.assertFalse(any(decisions), decisions)
+                self.assertEqual(result, fn(*args))
+
 
 class SharedReadCatTilingTests(TestCase):
     compile_cat = SharedReadCatTests.compile_cat
