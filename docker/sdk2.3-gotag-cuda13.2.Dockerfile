@@ -167,7 +167,7 @@ RUN python3 -m pip install --no-cache-dir \
         "tzlocal==4.2" \
         "uritemplate==3.0.1" \
         "urllib3==1.26.20" \
-        "cmake==3.27.0"
+        "cmake==4.4.3" \
         "uv==0.12.21" \
         "wcwidth==0.9.1" \
         "zipp==4.1.0"
