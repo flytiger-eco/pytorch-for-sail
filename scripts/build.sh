@@ -5,253 +5,209 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 
-# Source tree assembled by setup.sh.
+# Build in the original pytorch/ checkout by default; do not copy sources or select another build directory.
 PYTORCH_DIR="${PYTORCH_DIR:-$REPO_ROOT/pytorch}"
-export PYTORCH_DIR
-# Path of the source tree as seen inside the container.  Defaults to the
-# host path; override when the container mounts the same filesystem under a
-# different prefix (e.g. /mnt/ssd where the host uses /swhome).
+if [ ! -f "$PYTORCH_DIR/pyproject.toml" ]; then
+    echo "ERROR: source tree not found: $PYTORCH_DIR; run scripts/setup.sh first." >&2
+    exit 1
+fi
+PYTORCH_DIR="$(cd "$PYTORCH_DIR" && pwd)"
 CONTAINER_PYTORCH_DIR="${CONTAINER_PYTORCH_DIR:-$PYTORCH_DIR}"
-if [ ! -f "$PYTORCH_DIR/pyproject.toml" ] && [ ! -f "$PYTORCH_DIR/setup.py" ]; then
-    echo "ERROR: PyTorch source not found at $PYTORCH_DIR. Run scripts/setup.sh first." >&2
+CONTAINER_NAME="${CONTAINER_NAME:-}"
+DOCKER_IMAGE="${DOCKER_IMAGE:-}"
+if { [ -z "$CONTAINER_NAME" ] && [ -z "$DOCKER_IMAGE" ]; } || \
+   { [ -n "$CONTAINER_NAME" ] && [ -n "$DOCKER_IMAGE" ]; }; then
+    echo "ERROR: set exactly one of CONTAINER_NAME and DOCKER_IMAGE." >&2
     exit 1
 fi
 
-# Container configuration.  Pass CONTAINER_NAME to reuse an already-running
-# container, or DOCKER_IMAGE to start a fresh one; exactly one is required.
-CONTAINER_NAME="${CONTAINER_NAME:-}"
-DOCKER_IMAGE="${DOCKER_IMAGE:-}"
-
-# Build options.
-: "${USE_SAIL:=0}"
-: "${USE_PPU:=1}"
-: "${USE_CUDA:=1}"
-: "${USE_PCCL:=0}"
-: "${USE_NCCL:=1}"
-: "${USE_FLASH_ATTENTION:=1}"
-: "${BUILD_TEST:=0}"
-: "${MAX_JOBS:=32}"
-# Default dual-architecture build (Zhenwu 810/810E + M890); see README.
-: "${TORCH_CUDA_ARCH_LIST:=8.0a;8.9}"
-: "${TORCH_COMPAT_INPLACE:=1}"
-# Heavyweight optional backends, OFF by default to keep validation builds
-# fast (FA3 flex flash attention + elementwise optimization).  Export either
-# one as 1 to enable the corresponding backend.
-: "${USE_FLEX_FLASH_ATTENTION:=0}"
-: "${USE_ELEMENTWISE_OPT:=0}"
-# The wheel version is independent of the latest upstream revision from setup.sh.
-# Without this override, the build derives a version such as "2.14.1a0+git<sha>".
-: "${PYTORCH_BUILD_VERSION:=2.14.1}"
-: "${PYTORCH_BUILD_NUMBER:=0}"
-# Optional: install the decoupled PCCL/NCCL package from a tarball URL (with
-# its sha256) inside the container.  Empty = use the copy pre-installed in
-# the base image.
-: "${NCCL_PACKAGE_URL:=}"
-: "${NCCL_PACKAGE_SHA256:=93513c25af1a5c94ccc38483261b23de6e4912763c3a589e60b1f8dd86cc7a02}"
-
-BUILD_LOG="$PYTORCH_DIR/compile.log"
-BUILD_SCRIPT="/tmp/compat_build_in_container.sh"
+# Match the README and pass all options explicitly to avoid inheriting stale container settings.
+export USE_SAIL="${USE_SAIL:-0}" USE_PPU="${USE_PPU:-1}" USE_CUDA="${USE_CUDA:-1}"
+export USE_PCCL="${USE_PCCL:-0}" USE_NCCL="${USE_NCCL:-1}" USE_SYSTEM_NCCL="${USE_SYSTEM_NCCL:-1}"
+export USE_FLASH_ATTENTION="${USE_FLASH_ATTENTION:-1}"
+export USE_FLEX_FLASH_ATTENTION="${USE_FLEX_FLASH_ATTENTION:-0}" USE_ELEMENTWISE_OPT="${USE_ELEMENTWISE_OPT:-0}"
+export BUILD_TEST="${BUILD_TEST:-1}" MAX_JOBS="${MAX_JOBS:-128}"
+export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-8.0a;8.9}"
+export TORCH_COMPAT_INPLACE="${TORCH_COMPAT_INPLACE:-1}"
+export TORCH_BUILD_DIR="${TORCH_BUILD_DIR:-build}" TORCH_WHEEL_DIR="${TORCH_WHEEL_DIR:-dist}"
+export PYTORCH_BUILD_VERSION="${PYTORCH_BUILD_VERSION:-2.14.1}" PYTORCH_BUILD_NUMBER="${PYTORCH_BUILD_NUMBER:-0}"
+export NCCL_INCLUDE_DIR="${NCCL_INCLUDE_DIR:-/usr/local/pccl/nccl_wrapper/include}"
+export NCCL_LIB_DIR="${NCCL_LIB_DIR:-/usr/local/pccl/nccl_wrapper/lib}"
+export NCCL_PACKAGE_URL="${NCCL_PACKAGE_URL:-}"
+export NCCL_PACKAGE_SHA256="${NCCL_PACKAGE_SHA256:-93513c25af1a5c94ccc38483261b23de6e4912763c3a589e60b1f8dd86cc7a02}"
+export PIP_INDEX_URL="${PIP_INDEX_URL:-https://pypi.org/simple}" CMAKE_ARGS="${CMAKE_ARGS:-}"
+export RUN_GPU_TESTS="${RUN_GPU_TESTS:-1}" CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+if [ "$RUN_GPU_TESTS" != 0 ] && [ "$RUN_GPU_TESTS" != 1 ]; then
+    echo "ERROR: RUN_GPU_TESTS must be 0 or 1." >&2
+    exit 1
+fi
+ENV_ARGS=()
+for name in USE_SAIL USE_PPU USE_CUDA USE_PCCL USE_NCCL USE_SYSTEM_NCCL \
+    USE_FLASH_ATTENTION USE_FLEX_FLASH_ATTENTION USE_ELEMENTWISE_OPT BUILD_TEST MAX_JOBS \
+    TORCH_CUDA_ARCH_LIST TORCH_COMPAT_INPLACE TORCH_BUILD_DIR TORCH_WHEEL_DIR \
+    PYTORCH_BUILD_VERSION PYTORCH_BUILD_NUMBER NCCL_INCLUDE_DIR NCCL_LIB_DIR \
+    NCCL_PACKAGE_URL NCCL_PACKAGE_SHA256 PIP_INDEX_URL CMAKE_ARGS RUN_GPU_TESTS CUDA_VISIBLE_DEVICES; do
+    ENV_ARGS+=(-e "$name=${!name}")
+done
+BUILD_LOG="${BUILD_LOG:-$PYTORCH_DIR/compile.log}"
+BUILD_SCRIPT="$(mktemp "${TMPDIR:-/tmp}/compat_build.XXXXXX.sh")"
+trap 'rm -f "$BUILD_SCRIPT"' EXIT
 
 INNER=$(cat <<'IBSEOF'
 #!/usr/bin/env bash
-set -euo pipefail
-: "${USE_SAIL:=0}"
-: "${USE_PPU:=1}"
-: "${USE_CUDA:=1}"
-: "${USE_PCCL:=0}"
-: "${USE_NCCL:=1}"
-: "${USE_FLASH_ATTENTION:=1}"
-: "${BUILD_TEST:=0}"
-: "${MAX_JOBS:=32}"
-: "${TORCH_CUDA_ARCH_LIST:=8.0a;8.9}"
-: "${TORCH_COMPAT_INPLACE:=1}"
-# Version stamped into the wheel; without it the build derives
-# "2.14.1a0+git<sha>" from the git describe of the working tree.
-: "${PYTORCH_BUILD_VERSION:=2.14.1}"
-: "${PYTORCH_BUILD_NUMBER:=0}"
-export USE_SAIL USE_PPU USE_CUDA USE_PCCL USE_NCCL USE_FLASH_ATTENTION BUILD_TEST MAX_JOBS TORCH_CUDA_ARCH_LIST USE_FLEX_FLASH_ATTENTION USE_ELEMENTWISE_OPT PYTORCH_BUILD_VERSION PYTORCH_BUILD_NUMBER TORCH_COMPAT_INPLACE
-: "${USE_SYSTEM_NCCL:=1}"
-: "${NCCL_INCLUDE_DIR:=/usr/local/pccl/nccl_wrapper/include}"
-: "${NCCL_LIB_DIR:=/usr/local/pccl/nccl_wrapper/lib}"
-export USE_SYSTEM_NCCL NCCL_INCLUDE_DIR NCCL_LIB_DIR
+set -eo pipefail
 SRC="$PYTORCH_DIR"
-# Avoid picking up the pre-installed broken torch during configure/conversion.
-export PYTHONPATH="$SRC${PYTHONPATH:+:$PYTHONPATH}"
-export LD_LIBRARY_PATH="${NCCL_LIB_DIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-
 cd "$SRC"
-echo "=== Environment ==="
-python3 --version
-python3 -m pip --version
-nvcc --version
-echo "=== Install build tools ==="
-# The SDK base image ships no cmake/ninja; install the toolchain when it is
-# missing (idempotent for containers that already provide it).
-if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
-    apt-get update
-    apt-get install -y --no-install-recommends \
-      build-essential \
-      ca-certificates \
-      ccache \
-      cmake \
-      curl \
-      git \
-      libffi-dev \
-      libgflags-dev \
-      libgoogle-glog-dev \
-      libjpeg-dev \
-      libopenblas-dev \
-      libpng-dev \
-      libprotobuf-dev \
-      libssl-dev \
-      libsndfile1-dev \
-      ninja-build \
-      patch \
-      pkg-config \
-      protobuf-compiler \
-      python3-dev \
-      python3-packaging \
-      python3-pip \
-      python3-pytest \
-      python3-requests \
-      python3-six \
-      python3-typing-extensions \
-      python3-yaml
-    rm -rf /var/lib/apt/lists/*
+unset PYTHONPATH TORCH_COMPAT_DERIVED_DIR
+printf 'sources=%s architectures=%s build_dir=%s wheel_dir=%s\n' \
+    "$SRC" "$TORCH_CUDA_ARCH_LIST" "$TORCH_BUILD_DIR" "$TORCH_WHEEL_DIR"
+
+# Allow in-place incremental builds, but reject mismatched architecture caches without removing old artifacts.
+python3 -I - <<'PY'
+import os
+from pathlib import Path
+cache = Path(os.environ['TORCH_BUILD_DIR']) / 'CMakeCache.txt'
+if cache.exists():
+    entries = [line.split('=', 1)[1] for line in cache.read_text().splitlines()
+               if line.startswith('TORCH_CUDA_ARCH_LIST:')]
+    expected = set(os.environ['TORCH_CUDA_ARCH_LIST'].replace(' ', ';').split(';')) - {''}
+    actual = set(entries[0].replace(' ', ';').split(';')) - {''} if entries else set()
+    if actual != expected:
+        raise SystemExit(f'Build cache architecture mismatch: {actual} != {expected}; '
+                         'preserve the old build directory or explicitly set TORCH_BUILD_DIR first.')
+PY
+shopt -s nullglob
+WHEELS=("$TORCH_WHEEL_DIR"/torch-*.whl)
+if [ "${#WHEELS[@]}" -ne 0 ]; then
+    echo "ERROR: $TORCH_WHEEL_DIR already contains Torch wheels; preserve existing artifacts first." >&2
+    exit 1
 fi
-cmake --version | head -1
-ninja --version
-echo "=== Install NCCL/PCCL package ==="
-if [ -n "${NCCL_PACKAGE_URL:-}" ]; then
-    tmp=$(mktemp -d)
-    curl -fL --retry 3 --retry-delay 2 --max-time 900 "$NCCL_PACKAGE_URL" -o "$tmp/pccl.tar.gz"
-    echo "$NCCL_PACKAGE_SHA256  $tmp/pccl.tar.gz" | sha256sum -c -
-    tar xzf "$tmp/pccl.tar.gz" -C /usr/local
-    rm -rf "$tmp"
-    echo "PCCL/NCCL package installed from $NCCL_PACKAGE_URL"
-else
-    echo "Using the PCCL/NCCL copy pre-installed in the base image"
-fi
-echo "=== Install build deps ==="
-# The two packages whose floors exceed the Ubuntu apt versions are overlaid
-# with --ignore-installed (apt copies lack RECORD files, so an uninstall
-# attempt would fail); they land in site-packages and take precedence.
+
+echo "=== Install build dependencies ==="
+export DEBIAN_FRONTEND=noninteractive PIP_BREAK_SYSTEM_PACKAGES=1
+apt-get update
+apt-get install -y --no-install-recommends \
+    build-essential ca-certificates git ccache cmake ninja-build patch pkg-config curl \
+    python3-dev libffi-dev libssl-dev libopenblas-dev libjpeg-dev libpng-dev \
+    libgflags-dev libgoogle-glog-dev libprotobuf-dev protobuf-compiler libsndfile1-dev
 python3 -m pip install 'numpy<2' 'scikit-build-core>=1.0' \
     'setuptools>=77.0.3,<82' 'sympy>=1.13.3' 'networkx>=2.5.1' \
     filelock jinja2 'fsspec>=0.8.5' pyyaml six requests pytest pytest-timeout
 python3 -m pip install --ignore-installed 'packaging>=24.2' 'typing-extensions>=4.15,<5'
-# CMake runs tools.cudafy_compat automatically. Inplace mode modifies only
-# third-party sources in this dedicated CUDA-compatible checkout and checks
-# the conversion receipt on later runs. Set TORCH_COMPAT_INPLACE=0 to retain
-# the legacy derived-tree mode in a separate pristine checkout.
+python3 -m pip install 'intel-openmp==2021.1.1' 'tbb==2021.1.1'
+python3 -m pip check
 
-echo "=== Build wheel ==="
-mkdir -p dist
-WHEELS=(dist/torch-*.whl)
-if [ -e "${WHEELS[0]}" ]; then
-    echo "ERROR: dist already contains a Torch wheel; preserve it before rebuilding." >&2
-    exit 1
+# Use the bundled NCCL wrapper by default; verify the package before installing an explicit URL.
+if [ -n "$NCCL_PACKAGE_URL" ]; then
+    tmp="$(mktemp -d)"
+    curl -fL --retry 3 --retry-delay 2 --max-time 900 "$NCCL_PACKAGE_URL" -o "$tmp/pccl.tar.gz"
+    echo "$NCCL_PACKAGE_SHA256  $tmp/pccl.tar.gz" | sha256sum -c -
+    tar xzf "$tmp/pccl.tar.gz" -C /usr/local
+    rm -rf "$tmp"
 fi
-python3 -m pip wheel . --no-build-isolation --no-deps --no-cache-dir -w dist
-WHEELS=(dist/torch-*.whl)
+source /usr/local/PPU_SDK/envsetup.sh
+source /usr/local/pccl/envsetup.sh
+export CUDA_HOME=/usr/local/PPU_SDK/CUDA_SDK
+export CUDA_PATH="$CUDA_HOME" CUDA_TOOLKIT_ROOT_DIR="$CUDA_HOME"
+export CUDACXX="$CUDA_HOME/bin/nvcc" PATH="$CUDA_HOME/bin:$PATH"
+export LD_LIBRARY_PATH="$NCCL_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+test -f "$NCCL_INCLUDE_DIR/nccl.h"
+test -e "$NCCL_LIB_DIR/libnccl.so"
+SIX_SOURCE_DIR="$(python3 -I -c 'from pathlib import Path; import six; print(Path(six.__file__).parent)')"
+test -f "$SIX_SOURCE_DIR/six.py"
+export CMAKE_ARGS="${CMAKE_ARGS:+$CMAKE_ARGS }-DPYTHON_SIX_SOURCE_DIR=$SIX_SOURCE_DIR"
+set -u
+python3 --version
+cmake --version
+ninja --version
+"$CUDACXX" --version
+
+echo "=== Convert sources and build the wheel ==="
+python3 -m tools.cudafy_compat --inplace
+python3 -m pip wheel . -v --no-build-isolation --no-deps --no-cache-dir \
+    -C "build-dir=$TORCH_BUILD_DIR" --wheel-dir "$TORCH_WHEEL_DIR"
+WHEELS=("$TORCH_WHEEL_DIR"/torch-*.whl)
 test "${#WHEELS[@]}" -eq 1
 test -f "${WHEELS[0]}"
-echo "=== Install wheel ==="
-# NumPy 2.x ABI is incompatible with the NumPy 1.x used at build time.
-python3 -m pip install "numpy<2" --force-reinstall -q
+echo "=== Install and verify architectures ==="
 python3 -m pip install --force-reinstall --no-deps "${WHEELS[0]}"
-echo "=== Smoke test (matmul) ==="
-# Run from /tmp so Python imports the installed wheel, not the source tree.
-cd /tmp
-# PYTHONPATH served the configure/conversion phase above; drop it so the
-# smoke tests import the installed wheel instead of the source tree.
+python3 -m pip check
 unset PYTHONPATH
-python3 - <<'PY'
+python3 -I - <<'PY'
+import os
 import torch
-print("torch version:", torch.__version__)
-print("torch file:", torch.__file__)
-print("CUDA devices:", torch.cuda.device_count())
-assert torch.cuda.is_available(), "CUDA not available"
-assert torch.cuda._is_compiled(), "torch was built without CUDA support"
-print("nccl version:", torch.cuda.nccl.version())
-a = torch.randn(64, 64, device='cuda')
-b = torch.randn(64, 64, device='cuda')
-c = a @ b
-print("matmul result shape:", c.shape)
-assert c.shape == (64, 64)
-print("matmul smoke OK")
+print(torch.__version__, torch.version.cuda, torch.__file__)
+assert torch.__version__ == os.environ['PYTORCH_BUILD_VERSION']
+assert torch.version.cuda == '13.0' and torch.cuda._is_compiled()
+expected = set()
+for arch in os.environ['TORCH_CUDA_ARCH_LIST'].replace(' ', ';').split(';'):
+    if arch:
+        code = arch.removesuffix('+PTX').replace('.', '')
+        expected.add('sm_' + code)
+        if arch.endswith('+PTX'):
+            expected.add('compute_' + code)
+actual = set(torch.cuda.get_arch_list())
+print('Compiled architectures:', sorted(actual))
+assert actual == expected, (actual, expected)
+a = torch.arange(16, dtype=torch.float32).reshape(4, 4).requires_grad_()
+(a @ a.T).sum().backward()
+assert torch.isfinite(a.grad).all()
+print('Installation / architectures / CPU forward and backward: OK')
 PY
-echo "=== SDPA / transformer CUDA subset ==="
-# Bounded subset: the full `-k cuda` selection runs ~12k tests single-
-# process and takes hours; basic + sdpa covers the core paths quickly.
-python3 -m pytest "$SRC"/test/test_transformers.py -k "test_basic or test_sdpa" -x -q --timeout=300 || true
-echo "=== NCCL tests ==="
-# Upstream test file is missing an unittest import in some revisions.
-if ! grep -q "^import unittest" "$SRC"/test/distributed/test_nccl.py; then
-    sed -i '5a import unittest' "$SRC"/test/distributed/test_nccl.py
+
+if [ "$RUN_GPU_TESTS" = 1 ]; then
+    echo "=== GPU smoke tests: use an idle device with a matching architecture ==="
+    ppu-smi
+    timeout -k 10s 180s python3 -I - <<'PY'
+import os
+import torch
+import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
+assert torch.cuda.is_available()
+print('Device:', torch.cuda.get_device_name(0), torch.cuda.get_device_capability(0))
+a = torch.randn(64, 64, device='cuda')
+assert torch.isfinite(a @ a.T).all()
+if os.environ['USE_FLASH_ATTENTION'].lower() in ('1', 'on', 'true', 'yes'):
+    q, k, v = [torch.randn(1, 8, 128, 64, device='cuda', dtype=torch.bfloat16,
+                          requires_grad=True) for _ in range(3)]
+    with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+        out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+    out.sum().backward()
+    torch.cuda.synchronize()
+    assert torch.isfinite(out).all()
+    assert all(x.grad is not None and torch.isfinite(x.grad).all() for x in (q, k, v))
+    print('matmul / Flash forward / backward: OK')
+else:
+    torch.cuda.synchronize()
+    print('matmul: OK; Flash tests skipped (USE_FLASH_ATTENTION is disabled)')
+PY
+else
+    echo "GPU validation incomplete: RUN_GPU_TESTS=0; only installation, architecture, and CPU checks completed."
 fi
-# Exclude the whole NCCLSymmetricMemory* family: on PPU the one-shot
-# collectives need multimem/NVLS hardware (torch 2.10 verified:
-# test_symmetric_memory.py = 35 passed / 66 skipped, all skips are
-# multimem/multicast) and the NCCL-backend rendezvous fails fast on
-# NCCL 2.27 (needs >= 2.28), so they add nothing to the smoke run.
-# Substring -k is used on purpose: "not NCCLSymmetricMemoryTest" would
-# miss NCCLSymmetricMemoryNccl2Test / NCCLSymmetricMemoryNcclLazyTest.
-# CUDA_VISIBLE_DEVICES=0,1: with all 16 devices visible, spawn-based
-# tests start 16 workers whose PCCL init hangs the PPU driver (D-state,
-# unkillable, semaphore leak, blocks later CUDA context init).  Two
-# devices keep the spawn small; classic collectives still exercise the
-# real multi-GPU path.  -x/--timeout/outer timeout stay as hard bounds.
-CUDA_VISIBLE_DEVICES=0,1 timeout 900 python3 -m pytest "$SRC"/test/distributed/test_nccl.py \
-    -k "not NCCLSymmetricMemory" -x -q --timeout=300 || true
-echo "=== Build and test finished ==="
+echo "Build and checks completed; smoke tests do not replace full unit tests or hardware validation on other target architectures."
 IBSEOF
 )
 cat > "$BUILD_SCRIPT" <<< "$INNER"
 chmod +x "$BUILD_SCRIPT"
 
-rm -f "$BUILD_LOG"
-
-if [ -z "$CONTAINER_NAME" ] && [ -z "$DOCKER_IMAGE" ]; then
-    echo "ERROR: set CONTAINER_NAME (reuse a running container) or DOCKER_IMAGE (start a new one)." >&2
-    exit 1
-fi
-
 if [ -n "$CONTAINER_NAME" ]; then
-    echo "Running build in existing container $CONTAINER_NAME"
-    docker cp "$BUILD_SCRIPT" "$CONTAINER_NAME:/build.sh"
-    docker exec \
-        -e USE_SAIL -e USE_PPU -e USE_CUDA -e USE_PCCL -e USE_NCCL \
-        -e USE_FLASH_ATTENTION \
-        -e USE_SYSTEM_NCCL -e NCCL_INCLUDE_DIR -e NCCL_LIB_DIR \
-        -e BUILD_TEST -e MAX_JOBS -e TORCH_CUDA_ARCH_LIST \
-        -e TORCH_COMPAT_INPLACE \
-        -e USE_FLEX_FLASH_ATTENTION -e USE_ELEMENTWISE_OPT \
-        -e PYTORCH_BUILD_VERSION -e PYTORCH_BUILD_NUMBER \
-        -e NCCL_PACKAGE_URL -e NCCL_PACKAGE_SHA256 \
-        -e PYTORCH_DIR="$CONTAINER_PYTORCH_DIR" \
-        "$CONTAINER_NAME" bash /build.sh | tee -a "$BUILD_LOG"
+    echo "Build in existing container: $CONTAINER_NAME"
+    docker cp "$BUILD_SCRIPT" "$CONTAINER_NAME:/tmp/compat-build.sh"
+    docker exec "${ENV_ARGS[@]}" -e "PYTORCH_DIR=$CONTAINER_PYTORCH_DIR" \
+        "$CONTAINER_NAME" bash /tmp/compat-build.sh 2>&1 | tee "$BUILD_LOG"
 else
-    echo "Running build in new container from $DOCKER_IMAGE"
-    # PPU hosts expose the accelerator via /dev/alixpu* (control node +
-    # per-card nodes), not via the NVIDIA runtime; pass the control and
-    # card devices through so smoke tests can touch the hardware.  Extend
-    # with more --device entries when multi-card tests are needed.
-    docker run --rm \
-        --device /dev/alixpu \
-        --device /dev/alixpu_ctl \
-        -v "$PYTORCH_DIR:$PYTORCH_DIR" \
-        -v "$BUILD_SCRIPT:/build.sh" \
-        -e USE_SAIL -e USE_PPU -e USE_CUDA -e USE_PCCL -e USE_NCCL \
-        -e USE_FLASH_ATTENTION \
-        -e USE_SYSTEM_NCCL -e NCCL_INCLUDE_DIR -e NCCL_LIB_DIR \
-        -e BUILD_TEST -e MAX_JOBS -e TORCH_CUDA_ARCH_LIST \
-        -e TORCH_COMPAT_INPLACE \
-        -e USE_FLEX_FLASH_ATTENTION -e USE_ELEMENTWISE_OPT \
-        -e PYTORCH_BUILD_VERSION -e PYTORCH_BUILD_NUMBER \
-        -e NCCL_PACKAGE_URL -e NCCL_PACKAGE_SHA256 \
-        -e PYTORCH_DIR \
-        "$DOCKER_IMAGE" bash /build.sh | tee -a "$BUILD_LOG"
+    echo "Build in the original directory using SDK image: $DOCKER_IMAGE"
+    DEVICE_ARGS=()
+    for device in /dev/alixpu* /dev/alixpu-caps/* /dev/alixpu-caps-imex-channels/*; do
+        if [ -c "$device" ]; then DEVICE_ARGS+=(--device "$device"); fi
+    done
+    # Mount the parent repository so submodule Git objects remain accessible; do not copy or reset sources.
+    docker run --rm --entrypoint /bin/bash --shm-size=8g \
+        "${DEVICE_ARGS[@]}" \
+        -v "$REPO_ROOT:$REPO_ROOT" -v "$PYTORCH_DIR:$PYTORCH_DIR" \
+        -v "$BUILD_SCRIPT:/tmp/compat-build.sh:ro" \
+        "${ENV_ARGS[@]}" -e "PYTORCH_DIR=$PYTORCH_DIR" \
+        "$DOCKER_IMAGE" /tmp/compat-build.sh 2>&1 | tee "$BUILD_LOG"
 fi
 
 echo ""
