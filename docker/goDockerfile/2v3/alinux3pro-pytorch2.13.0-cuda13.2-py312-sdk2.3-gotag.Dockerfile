@@ -1,26 +1,24 @@
-# PyTorch-for-SAIL 2.14.1 runtime environment on SAIL SDK v2.2.2 .
-
-ARG BASE_IMAGE=pkg.flytiger-eco.com/docker_release/ppu:sdk2.2.2-cuda13.2-ubuntu24-py312-20261210
+ARG BASE_IMAGE=pkg.flytiger-eco.com/docker_release/ppu:sdk2.2.2-cuda13.2-alinux3pro-py312-20261210
 FROM ${BASE_IMAGE}
 
 USER root
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-ARG PYPI_INDEX_URL=https://mirrors.aliyun.com/pypi/simple
+ARG PYPI_INDEX_URL=https://mirrors.ustc.edu.cn/pypi/simple/
 ARG SAIL_PIP_INDEX=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple
 
 ARG SAIL_PACKAGES="\
-    torch==2.14.1+v0.1.0.ppu2.2.2 \
-    torchvision==0.29.1+v0.1.0.ppu2.2.2 \
-    triton==3.8.0+v0.1.0.ppu2.2.0"
+    torch==2.13.0+v0.3.0.ppu2.3 \
+    torchvision==0.28.0+v0.1.0.ppu2.3 \
+    triton==3.7.1+v0.2.0.ppu2.3"
 
-ARG PCCL_VERSION=2.2.3
-ARG PCCL_OS=ubuntu2404
-ARG PCCL_TARBALL=nccl-2.27.3-v13_${PCCL_OS}_sdk-v${PCCL_VERSION}.tar.gz
-ARG PCCL_URL=https://pkg.flytiger-eco.com/artifactory/generic-local/NCCL/v${PCCL_VERSION}/${PCCL_TARBALL}
+ARG NCCL_VERSION=2.3.0
+ARG NCCL_OS=afa3
+ARG NCCL_TARBALL=nccl-2.30.4-v13_${NCCL_OS}_sdk-v${NCCL_VERSION}.tar.gz
+ARG NCCL_URL=https://pkg.flytiger-eco.com/artifactory/generic-local/NCCL/v${NCCL_VERSION}/${NCCL_TARBALL}
 
-LABEL org.opencontainers.image.title="PyTorch-for-SAIL SDK v2.2.2 runtime" \
-      org.opencontainers.image.description="PyTorch-for-SAIL 2.14.1 with triton and PCCL ${PCCL_VERSION}"
+LABEL org.opencontainers.image.title="PyTorch-for-SAIL SDK v2.3 runtime" \
+      org.opencontainers.image.description="PyTorch-for-SAIL 2.13 with triton and NCCL ${NCCL_VERSION} (SAIL / nccl)"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_BREAK_SYSTEM_PACKAGES=1 \
@@ -38,22 +36,30 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         wget \
     && rm -rf /var/lib/apt/lists/* \
     && git config --global --add safe.directory '*'
-ENV PATH="/root/.cargo/bin:${PATH}"
+
+ENV CARGO_HOME=/usr/local/cargo \
+    RUSTUP_HOME=/usr/local/rustup
+ENV PATH="${CARGO_HOME}/bin:${PATH}"
 RUN curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.rustup.rs \
         | sh -s -- -y --no-modify-path --profile minimal \
-    && rustc --version && cargo --version
+    && for tool in "${CARGO_HOME}"/bin/*; do \
+        ln -s "${tool}" "/usr/local/bin/$(basename "${tool}")" || exit 1; \
+    done \
+    && env PATH=/usr/local/bin:/usr/bin:/bin rustc --version \
+    && env PATH=/usr/local/bin:/usr/bin:/bin cargo --version \
+    && /bin/bash -lc 'rustc --version && cargo --version'
 
 RUN set -eux; \
-    if [ -n "${PCCL_URL:-}" ]; then \
-        tarball="/tmp/${PCCL_TARBALL}"; \
-        curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "${tarball}" "${PCCL_URL}"; \
+    if [ -n "${NCCL_URL:-}" ]; then \
+        tarball="/tmp/${NCCL_TARBALL}"; \
+        curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "${tarball}" "${NCCL_URL}"; \
         rm -rf "${NCCL_HOME}"; \
         tar zxf "${tarball}" -C /usr/local; \
         rm -f "${tarball}"; \
     elif [ -f "${NCCL_INCLUDE_DIR}/pccl.h" ] && [ -e "${NCCL_LIB_DIR}/libpccl.so" ]; then \
-        echo "PCCL: using the copy bundled in the base image"; \
+        echo "NCCL: using the copy bundled in the base image"; \
     else \
-        echo "ERROR: no PCCL; pass --build-arg PCCL_URL=<${PCCL_TARBALL} link from https://www.flytiger-eco.com/home>" >&2; \
+        echo "ERROR: no nCCL; pass --build-arg" >&2; \
         exit 1; \
     fi; \
     test -f "${NCCL_INCLUDE_DIR}/pccl.h"; \
@@ -150,25 +156,23 @@ RUN python3 -m pip install --no-cache-dir \
         "zipp==3.8.0"
 
 RUN source "${PPU_SDK}/envsetup.sh" >/dev/null \
+    && source "${NCCL_HOME}/envsetup.sh" release >/dev/null \
     && for spec in ${SAIL_PACKAGES}; do \
         echo "==> Installing ${spec}" \
         && python3 -m pip install \
             --no-cache-dir \
             --no-deps \
-            --no-build-isolation \
-            --timeout 300 \
-            --retries 5 \
-            --index-url ${SAIL_PIP_INDEX} \
+            --index-url "${SAIL_PIP_INDEX}" \
             "${spec}" \
         || exit 1; \
     done \
     && for spec in ${SAIL_PACKAGES}; do \
         python3 -m pip show "${spec%%==*}" | grep -E '^(Name|Version):' || exit 1; \
-    done
+    done \
+    && python3 -m pip check
 
 RUN source "${PPU_SDK}/envsetup.sh" >/dev/null \
     && source "${NCCL_HOME}/envsetup.sh" release >/dev/null \
-    && echo "PCCL libs:" && ls -l "${NCCL_LIB_DIR}"/libpccl.so* \
     && python3 -c 'import torch, triton; print("torch", torch.__version__, "triton", triton.__version__, "distributed", torch.distributed.is_available())'
 
 WORKDIR /workspace
