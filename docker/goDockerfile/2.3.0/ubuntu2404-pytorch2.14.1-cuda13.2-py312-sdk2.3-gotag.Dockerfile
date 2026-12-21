@@ -10,9 +10,9 @@ ARG ALIYUN_PIP_INDEX=https://mirrors.ustc.edu.cn/pypi/simple/
 ARG SAIL_PIP_INDEX=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple
 
 ARG SAIL_PACKAGES="\
-    triton==3.8.0+v0.1.0.ppu2.3.0 \
-    torch==2.14.1+v0.1.0.ppu2.3.0 \
-    torchvision==0.29.1+v0.1.0.ppu2.3.0"
+    triton==3.8.0+v0.1.0.ppu2.3 \
+    torch==2.14.1+v0.1.0.ppu2.3 \
+    torchvision==0.29.1+v0.1.0.ppu2.3"
 
 ARG NCCL_VERSION=2.3.0
 ARG NCCL_OS=ubuntu2404
