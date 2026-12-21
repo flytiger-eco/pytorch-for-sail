@@ -109,10 +109,9 @@ bool try_launch_cat_opt(
       reinterpret_cast<std::uintptr_t>(out.const_data_ptr()) % 16 != 0) {
     return false;
   }
-  // Avoid metadata H2D overhead dominating tiny concats.
-  if (out.numel() < 65536) {
-    return false;
-  }
+  // No minimum-size gate: an ON/OFF sweep (numel 192 .. 151M, strided and
+  // stride-0 broadcast inputs) shows the fast path wins at every size; the
+  // pinned-metadata + H2D setup adds only ~1us over the native launch floor.
 
   std::vector<int64_t> metadata;
   metadata.reserve(kHeaderFields + tensors.size() * kInputFields);
