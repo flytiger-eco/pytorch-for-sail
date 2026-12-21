@@ -370,8 +370,8 @@ CUTLASS_DEVICE void fmha_bwd_dq_device(FmhaBwdParams const& params, char* smem_r
         float z = 1.f;
         if (params.use_dropout) {
           z = fmha_dropout_z(
-              rng_seed, dropout_offset_bh, row, col,
-              params.dropout_keep_u8, params.dropout_scale);
+              rng_seed, dropout_offset_bh, row, col, params.seqlen_k,
+              params.dropout_prob, params.dropout_scale);
         }
         float const p_val = tSrS_rowcol(mi, ni);
         float const ds = p_val * (z * tdP_rowcol(mi, ni) - delta_row);
@@ -766,8 +766,8 @@ CUTLASS_DEVICE void fmha_bwd_dkv_device(FmhaBwdParams const& params, char* smem_
         float z = 1.f;
         if (params.use_dropout) {
           z = fmha_dropout_z(
-              rng_seed, dropout_offset_bh, row, col,
-              params.dropout_keep_u8, params.dropout_scale);
+              rng_seed, dropout_offset_bh, row, col, params.seqlen_k,
+              params.dropout_prob, params.dropout_scale);
         }
         float const p_val = tSrS_rowcol(mi, ni);
         tdP_rowcol(mi, ni) = p_val * (z * tdP_rowcol(mi, ni) - delta_row);

@@ -8,6 +8,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <curand_kernel.h>
 #include <vector_types.h>
 
 #include <cute/tensor.hpp>
@@ -327,53 +328,23 @@ CUTE_DEVICE T warp_uniform(T a) {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-// Bitwise-identical Philox4x32-10 implementation (matching flex-flash-attention
-// csrc/dropout_flex_flash.h / FA2 philox.cuh).
-__device__ __forceinline__ uint2 arb_philox_mulhilo32(uint32_t a, uint32_t b) {
-  unsigned long long tmp;
-  asm("mul.wide.u32 %0, %1, %2;\n\t" : "=l"(tmp) : "r"(a), "r"(b));
-  return *reinterpret_cast<uint2*>(&tmp);
-}
-
-__device__ __forceinline__ uint4 arb_philox_single_round(const uint4 ctr, const uint2 key) {
-  constexpr uint32_t kPhiloxSA = 0xD2511F53u;
-  constexpr uint32_t kPhiloxSB = 0xCD9E8D57u;
-  uint2 res0 = arb_philox_mulhilo32(kPhiloxSA, ctr.x);
-  uint2 res1 = arb_philox_mulhilo32(kPhiloxSB, ctr.z);
-  uint4 ret = {res1.y ^ ctr.y ^ key.x, res1.x, res0.y ^ ctr.w ^ key.y, res0.x};
-  return ret;
-}
-
-__device__ __forceinline__ uint4 arb_philox(uint64_t seed, uint64_t subsequence, uint64_t offset) {
-  constexpr uint32_t kPhilox10A = 0x9E3779B9u;
-  constexpr uint32_t kPhilox10B = 0xBB67AE85u;
-  uint2 key = make_uint2(
-      static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32));
-  uint4 counter = make_uint4(
-      static_cast<uint32_t>(offset), static_cast<uint32_t>(offset >> 32),
-      static_cast<uint32_t>(subsequence), static_cast<uint32_t>(subsequence >> 32));
-  #pragma unroll
-  for (int i = 0; i < 6; ++i) {
-    counter = arb_philox_single_round(counter, key);
-    key.x += kPhilox10A;
-    key.y += kPhilox10B;
-  }
-  return arb_philox_single_round(counter, key);
-}
-
-// Coordinate-keyed dropout multiplier: Z = keep ? scale : 0.
-// Subsequence encodes (col, row) so fwd and bwd agree on every element.
+// Dropout multiplier: Z = keep ? scale : 0.
+// Reproduces the xformers / cutlass2 mem_efficient dropout convention, which is
+// also what at::_fill_mem_eff_dropout_mask_ (used by the upstream tests) emits:
+// element (row, col) of head (b, h) is the curand uniform value at linear
+// index L = offset_bh + row * seqlen_k + col, i.e. lane (L % 4) of the
+// Philox block at counter (L / 4) with subsequence 0. Forward and backward
+// share this function so they agree on every element.
 __device__ __forceinline__ float fmha_dropout_z(
-    uint64_t seed, uint64_t offset_bh, int row, int col,
-    uint32_t keep_u8, float scale) {
-  if (keep_u8 == 0u) {
-    return 0.f;
-  }
-  uint64_t const subseq =
-      (uint64_t(static_cast<uint32_t>(col)) << 32) | static_cast<uint32_t>(row);
-  uint4 const rnd = arb_philox(seed, subseq, offset_bh);
-  bool const keep = (rnd.x & 0xFFu) <= keep_u8;
-  return keep ? scale : 0.f;
+    uint64_t seed, uint64_t offset_bh, int row, int col, int seqlen_k,
+    float dropout_prob, float scale) {
+  uint64_t const linear =
+      offset_bh + uint64_t(static_cast<uint32_t>(row)) * uint64_t(seqlen_k) +
+      uint64_t(static_cast<uint32_t>(col));
+  curandStatePhilox4_32_10_t state;
+  curand_init(seed, 0, linear, &state);
+  float const u = curand_uniform(&state);
+  return u > dropout_prob ? scale : 0.f;
 }
 
 }  // namespace mem_eff_cutlass3
