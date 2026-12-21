@@ -1,7 +1,7 @@
 # eco-source-ref: production
 # eco-dockerfile-ref: production/docker/goDockerfile/2.3.0/ubuntu2404-pytorch2.11.0-cuda13.0-py312-sdk2.3-gotag.Dockerfile
 # eco-replace: PPU_BASE_SDK to use gotag.ppubr2.3
-# eco-replace: torch==2.11.0+v0.4.0.ppu2.3
-# eco-replace: torchvision==0.26.0+v0.1.0.ppu2.3
-# eco-replace: triton==3.6.0+v0.5.0.ppu2.3
-# eco-replace: NCCL to use gotag.ppubr2.3
+# eco-replace: torch==2.11.0+v0.4.0.gotag.ppubr2.3, gotag commit==3a92b32228a4dee227d0db59702144128ebd6ec3
+# eco-replace: torchvision==0.26.0+v0.1.0.gotag.ppubr2.3
+# eco-replace: triton==3.6.0+v0.5.0.gotag.ppubr2.3
+# eco-replace: COMM to use gotag.ppubr2.3
