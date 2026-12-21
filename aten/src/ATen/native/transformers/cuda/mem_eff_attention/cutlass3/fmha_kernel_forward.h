@@ -464,8 +464,8 @@ CUTLASS_DEVICE void fmha_fwd_device(FmhaFwdParams const& params, char* smem_raw)
           int const row = row_base + int(get<0>(tScS_rowcol(mi, ni)));
           int const col = n_block * kBlockN + int(get<1>(tScS_rowcol(mi, ni)));
           float const z = fmha_dropout_z(
-              rng_seed, dropout_offset_bh, row, col,
-              params.dropout_keep_u8, params.dropout_scale);
+              rng_seed, dropout_offset_bh, row, col, params.seqlen_k,
+              params.dropout_prob, params.dropout_scale);
           tSrS_rowcol(mi, ni) *= z;
         }
       }

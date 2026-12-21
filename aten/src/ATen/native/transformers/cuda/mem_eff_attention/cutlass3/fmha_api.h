@@ -44,7 +44,6 @@ struct FmhaFwdParams {
   bool use_dropout = false;
   float dropout_prob = 0.f;
   float dropout_scale = 1.f;
-  uint32_t dropout_keep_u8 = 255;
   uint64_t rng_seed = 0;
   uint64_t rng_offset = 0;
   // CUDA graph capture: read (seed, offset) from device pointers and publish
@@ -103,7 +102,6 @@ struct FmhaBwdParams {
   bool use_dropout = false;
   float dropout_prob = 0.f;
   float dropout_scale = 1.f;
-  uint32_t dropout_keep_u8 = 255;
   uint64_t rng_seed = 0;
   uint64_t rng_offset = 0;
   bool rng_captured = false;

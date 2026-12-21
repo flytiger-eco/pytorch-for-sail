@@ -470,8 +470,6 @@ efficient_attention_forward_cutlass_origin(
     p.use_dropout = use_dropout;
     p.dropout_prob = static_cast<float>(dropout_p);
     p.dropout_scale = 1.f / (1.f - static_cast<float>(dropout_p));
-    p.dropout_keep_u8 = static_cast<uint32_t>(
-        std::floor((1.0 - dropout_p) * 255.0));
     p.rng_seed = rng_seed;
     p.rng_offset = rng_offset;
     if (use_dropout && rng_captured) {
@@ -915,8 +913,6 @@ mem_efficient_attention_backward_cutlass_origin(
   p.use_dropout = use_dropout;
   p.dropout_prob = static_cast<float>(dropout_p);
   p.dropout_scale = 1.f / (1.f - static_cast<float>(dropout_p));
-  p.dropout_keep_u8 = static_cast<uint32_t>(
-      std::floor((1.0 - dropout_p) * 255.0));
   p.rng_seed = rng_seed;
   p.rng_offset = rng_offset;
   if (use_dropout && rng_captured) {

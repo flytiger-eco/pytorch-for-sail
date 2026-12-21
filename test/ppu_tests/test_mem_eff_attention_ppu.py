@@ -127,54 +127,34 @@ def _ref_grad_bias(q, k, v, grad_out, bias, mask_type, scale, window=None,
     return gb
 
 
-def _arb_philox(seed, subsequence, offset):
-    """Bit-exact Python reference of the kernel's Philox4x32-10."""
-    mask = 0xFFFFFFFF
-    key = [seed & mask, (seed >> 32) & mask]
-    ctr = [(offset >> (32 * i)) & mask for i in range(2)] + [
-        (subsequence >> (32 * i)) & mask for i in range(2)]
-
-    def mulhilo(a, b):
-        prod = a * b
-        return prod & mask, (prod >> 32) & mask
-
-    def single(cur, k):
-        lo0, hi0 = mulhilo(0xD2511F53, cur[0])
-        lo1, hi1 = mulhilo(0xCD9E8D57, cur[2])
-        return [
-            (hi1 ^ cur[1] ^ k[0]) & mask, lo1,
-            (hi0 ^ cur[3] ^ k[1]) & mask, lo0,
-        ]
-
-    for _ in range(6):
-        ctr = single(ctr, key)
-        key[0] = (key[0] + 0x9E3779B9) & mask
-        key[1] = (key[1] + 0xBB67AE85) & mask
-    return single(ctr, key)
-
-
 def _dropout_z(seed, offset, b, h, m, n, dropout_p, device,
                stride_m=None, stride_n=None):
-    """Reference Z[b, h, m, n] (keep * 1/(1-p) or 0) matching the kernel."""
-    keep_u8 = int(math.floor((1.0 - dropout_p) * 255.0))
+    """Reference Z[b, h, m, n] (keep * 1/(1-p) or 0) matching the kernel.
+
+    Follows the xformers / cutlass2 mem_efficient dropout convention that the
+    kernel reproduces and that `torch._fill_mem_eff_dropout_mask_` emits:
+    element (r, c) of head (bi, hi) is the curand uniform value at linear index
+    offset + (bi * h + hi) * stride_m * stride_n + r * stride_n + c, where
+    stride_m / stride_n are the max sequence lengths (dense: m/n,
+    varlen: max_q/max_k). A head is kept when that value is > dropout_p.
+    """
     scale = 1.0 / (1.0 - dropout_p) if dropout_p < 1.0 else 0.0
     z = torch.zeros(b, h, m, n, dtype=torch.float64, device=device)
-    seed_off = seed & ((1 << 64) - 1)
-    off0 = offset & ((1 << 64) - 1)
-    # Legacy stream offset layout: (batch * num_heads + head) * M * N, where
-    # M/N are the max sequence lengths (dense: m/n, varlen: max_q/max_k).
     stride_m = m if stride_m is None else stride_m
     stride_n = n if stride_n is None else stride_n
+    off0 = offset & ((1 << 64) - 1)
+    # One head at a time: _fill_mem_eff_dropout_mask_ indexes a dense
+    # [B, H, M, N] tensor with strides M/N, so the per-head offset is folded
+    # into the stream offset and the head is sliced out of a [1, 1, M, N] tile.
+    ru = torch.empty((1, 1, stride_m, stride_n), dtype=torch.float32,
+                     device=device)
     for bi in range(b):
         for hi in range(h):
             off_bh = (off0 + (bi * h + hi) * stride_m * stride_n) & (
                 (1 << 64) - 1)
-            for r in range(m):
-                for c in range(n):
-                    subseq = ((c & 0xFFFFFFFF) << 32) | (r & 0xFFFFFFFF)
-                    rnd0 = _arb_philox(seed_off, subseq, off_bh)[0]
-                    if keep_u8 > 0 and (rnd0 & 0xFF) <= keep_u8:
-                        z[bi, hi, r, c] = scale
+            torch._fill_mem_eff_dropout_mask_(ru, dropout_p, seed, off_bh)
+            keep = ru[0, 0, :m, :n] > dropout_p
+            z[bi, hi] = keep.to(torch.float64) * scale
     return z
 
 
