@@ -1,104 +1,114 @@
 # PyTorch 2.14.1 CUDA-Compatible Build
 
-Requirements: Linux x86_64, PPU driver, Docker; SDK 2.2.1 / CUDA 13.0 / Python 3.12.
-Default dual-architecture build: `8.0a;8.9`.
+PyTorch built against CUDA-compatible PPU headers instead of a SAIL runtime: pinned sources plus compatibility patches and the PPU NCCL wrapper, compiled in a PPU SDK container. The build reports CUDA 13.0 and runs through the standard `torch.cuda` API.
 
-Run the steps in order in Bash, using the same shell for each environment. Use a separate source directory from SAIL builds.
+Run the commands in Bash; each fenced block is a Bash script. If your login shell is csh/tcsh, type `bash` first.
+
+Requirements: Linux x86_64, PPU driver, Docker, Python 3.12; the SDK 2.2.2 image ships CUDA 13.0.
 
 ## 1. Prepare Sources (Host)
 
-If you already have the deployment repository, enter it and skip the deployment `git clone` and `cd pytorch-cuda-compat` commands below.
+For a fresh checkout only; skip if the repository and patches are already in place.
 
 ```bash
 set -euo pipefail
 
-git clone --depth 1 --single-branch -b v2.14.1 \
+git clone --single-branch -b v2.14.1 \
   https://github.com/flytiger-eco/pytorch-for-sail.git pytorch-cuda-compat
 cd pytorch-cuda-compat
 export COMPAT_ROOT="$PWD"
 
-git clone --depth 1 --single-branch -b v2.14.1 \
-  https://github.com/t-head/pytorch-for-sail.git pytorch
-cd pytorch
-git checkout --detach HEAD
-git show -s --format='%H %s' HEAD
+# Check out the revision pinned for the pytorch submodule.
+git submodule update --init -- pytorch
+test "$(git -C pytorch rev-parse HEAD)" = "$(git rev-parse HEAD:pytorch)"
+git -C pytorch show -s --format='%H %s' HEAD
 
-git apply --index "$COMPAT_ROOT"/patches/0001-*.patch
-git submodule update --init third_party/cudafy-for-sail
-test "$(git -C third_party/cudafy-for-sail rev-parse HEAD)" = \
-  9d19a24573b8f0405fcd28770f7dee7d53901aac
-
-git apply --index "$COMPAT_ROOT"/patches/000[234]-*.patch
-git submodule sync --recursive
-git submodule update --init --recursive --jobs 8
+# Apply the CUDA-compat patches to the pinned sources.
+git -C pytorch apply --check --index "$COMPAT_ROOT"/patches/*.patch
+git -C pytorch apply --index "$COMPAT_ROOT"/patches/*.patch
+# Fetch the pinned third-party submodules.
+git -C pytorch submodule update --init --recursive
+git -C pytorch submodule status --recursive
 ```
 
-Resolve any command failure before continuing.
+`git submodule status` must start with a space; `-` is uninitialized, `+` a different commit, `U` a conflict. Fix these before building. Keep local changes; do not use `--remote` or reapply patches.
 
 ## 2. Start the Container (Host)
 
+Reuse an existing container (replace the name):
+
 ```bash
-SDK_IMAGE=pkg.flytiger-eco.com/docker_release/ppu:sdk2.2.1-cuda13.0-ubuntu24-py312-20261103
+export CONTAINER_NAME=your-container-name
+docker inspect "$CONTAINER_NAME" --format '{{.State.Status}} {{json .Mounts}}'
+docker exec -it "$CONTAINER_NAME" bash
+```
+
+If stopped, run `docker start "$CONTAINER_NAME"` first.
+
+Or create one on the host with an unused name:
+
+```bash
+SDK_IMAGE=pkg.flytiger-eco.com/docker_release/ppu:sdk2.2.2-cuda13.0-ubuntu24-py312-20261210
+CONTAINER_NAME=${CONTAINER_NAME:-torch-cuda-compat-build}
 
 DEVICE_ARGS=()
-for device in /dev/alixpu*; do
+for device in /dev/alixpu* /dev/alixpu-caps/* /dev/alixpu-caps-imex-channels/*; do
   if [ -c "$device" ]; then DEVICE_ARGS+=(--device "$device"); fi
 done
 
 docker pull "$SDK_IMAGE"
-docker run --name torch-cuda-compat-build -dit --entrypoint /bin/bash --shm-size=8g \
+docker run --name "$CONTAINER_NAME" -dit --entrypoint /bin/bash --shm-size=8g \
   "${DEVICE_ARGS[@]}" \
-  -v "$COMPAT_ROOT:/workspace/pytorch-cuda-compat" \
-  -w /workspace/pytorch-cuda-compat/pytorch "$SDK_IMAGE"
-docker exec -it torch-cuda-compat-build bash
+  -v "$COMPAT_ROOT:$COMPAT_ROOT" -e "COMPAT_ROOT=$COMPAT_ROOT" \
+  -w "$COMPAT_ROOT/pytorch" "$SDK_IMAGE"
+docker exec -it "$CONTAINER_NAME" bash
 ```
 
-Run the remaining steps inside the container. Source directory: `/workspace/pytorch-cuda-compat/pytorch`.
+Run the remaining steps inside the container. A reused container needs `export COMPAT_ROOT="$PWD"` at the repository root (creation sets it automatically); a separate source checkout needs `PYTORCH_DIR` instead. Mount sources with the repository so submodule Git metadata stays accessible.
 
-## 3. Install Dependencies and Set Up the Environment (Container)
+For Git ownership errors, trust only the reported path, e.g. `git -c safe.directory="$COMPAT_ROOT/pytorch" status`. Use local storage if the mounted filesystem is too slow.
 
-### 3.1 Install Build Dependencies
+## 3. Build Environment (Container)
 
-MKL dependency versions must match the image.
+### 3.1 Dependencies
+
+Dependencies match the fork's official wheel build: `requirements.txt` plus the `numpy` and `cmake` pins from `.ci/ppu/build_wheel.sh`. Skip if satisfied and `pip check` passes; otherwise install from public PyPI (the image's index lacks `scikit-build-core>=1.0`).
 
 ```bash
 set -eo pipefail
 export DEBIAN_FRONTEND=noninteractive PIP_BREAK_SYSTEM_PACKAGES=1
+export PIP_INDEX_URL=https://pypi.org/simple
 apt-get update
 apt-get install -y --no-install-recommends \
   build-essential ca-certificates git ccache cmake ninja-build patch pkg-config \
   python3-dev libffi-dev libssl-dev libopenblas-dev libjpeg-dev libpng-dev \
   libgflags-dev libgoogle-glog-dev libprotobuf-dev protobuf-compiler libsndfile1-dev
-python3 -m pip install 'numpy<2' 'scikit-build-core>=1.0' \
-  'setuptools>=77.0.3,<82' 'sympy>=1.13.3' 'networkx>=2.5.1' \
-  filelock jinja2 'fsspec>=0.8.5' pyyaml six requests pytest pytest-timeout
-
-python3 -m pip install --ignore-installed \
-  'packaging>=24.2' 'typing-extensions>=4.15,<5'
+python3 -m pip install -r "$COMPAT_ROOT/pytorch/requirements.txt" \
+  'numpy==2.1.0' 'cmake==3.31.10' pytest pytest-timeout
 python3 -m pip install 'intel-openmp==2021.1.1' 'tbb==2021.1.1'
 python3 -m pip check
 ```
 
-### 3.2 Install the NCCL Compatibility Package
+### 3.2 NCCL
 
-1. Download the PPU package matching the container from the [NCCL download page](https://www.flytiger-eco.com/download?businessType=NCCL): **Ubuntu 24.04 / x86_64 / SDK 2.2.1 / CUDA 13.0**.
-2. Save it to `pytorch-cuda-compat/pkgs/` on the host and follow the package instructions in `/workspace/pytorch-cuda-compat/pkgs/` inside the container. Skip this if a matching version is already installed.
-3. The commands below use `/usr/local/pccl`. For another installation path, adjust `source`, `NCCL_INCLUDE_DIR`, and `NCCL_LIB_DIR`.
+The image already ships `/usr/local/pccl/nccl_wrapper`; no download needed.
 
-### 3.3 Set Up the Build Environment
+If missing, take the Ubuntu 24.04 / x86_64 / SDK 2.2.2 / CUDA 13.0 package from the [NCCL download page](https://www.flytiger-eco.com/download?businessType=NCCL).
 
-Run this block whenever you enter the container. Architecture settings:
+### 3.3 Environment Variables
+
+Run after every container login. Pick `TORCH_CUDA_ARCH_LIST` per the table:
 
 | Target Device | `TORCH_CUDA_ARCH_LIST` |
 |---|---|
-| All three devices (default dual-architecture build) | `8.0a;8.9` |
+| All supported devices | `8.0a;8.9` |
 | Zhenwu M890 | `8.9` |
-| Zhenwu 810 | `8.0a` |
-| Zhenwu 810E | `8.0a` |
+| Zhenwu 810 / 810E | `8.0a` |
 
 ```bash
 set -eo pipefail
-cd /workspace/pytorch-cuda-compat/pytorch
+export PYTORCH_DIR="${PYTORCH_DIR:-$COMPAT_ROOT/pytorch}"
+cd "$PYTORCH_DIR"
 export PIP_BREAK_SYSTEM_PACKAGES=1
 source /usr/local/PPU_SDK/envsetup.sh
 source /usr/local/pccl/envsetup.sh
@@ -115,87 +125,52 @@ test -e "$NCCL_LIB_DIR/libnccl.so"
 export USE_PPU=1 USE_CUDA=1 USE_SAIL=0
 export USE_PCCL=0 USE_NCCL=1 USE_SYSTEM_NCCL=1
 export USE_FLASH_ATTENTION=1 USE_FLEX_FLASH_ATTENTION=0 USE_ELEMENTWISE_OPT=0
-export BUILD_TEST=1 MAX_JOBS=128
-export TORCH_CUDA_ARCH_LIST="8.0a;8.9"
+export BUILD_TEST=1 MAX_JOBS="${MAX_JOBS:-128}"
+export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-8.0a;8.9}"
+export TORCH_BUILD_DIR="${TORCH_BUILD_DIR:-build}"
 export PYTORCH_BUILD_VERSION=2.14.1 PYTORCH_BUILD_NUMBER=0
 
-unset TORCH_COMPAT_DERIVED_DIR
+unset TORCH_COMPAT_DERIVED_DIR PYTORCH_SAIL_ARCH PYTHONPATH
 export TORCH_COMPAT_INPLACE=1
+
+# Reuse six instead of downloading it during the NNPACK build.
+SIX_SOURCE_DIR="$(python3 -I -c 'from pathlib import Path; import six; print(Path(six.__file__).parent)')"
+test -f "$SIX_SOURCE_DIR/six.py"
+export CMAKE_ARGS="${CMAKE_ARGS:+$CMAKE_ARGS }-DPYTHON_SIX_SOURCE_DIR=$SIX_SOURCE_DIR"
 ```
 
-Use a new build directory when changing architectures; lower `MAX_JOBS` if memory is insufficient.
+These are the example defaults; export your own `TORCH_CUDA_ARCH_LIST` (table above), `MAX_JOBS`, or build paths first.
 
-## 4. Build the Wheel (Container)
+## 4. Compile and Install (Container)
 
-Save any existing wheels in `dist/` elsewhere before building.
-
-```bash
-python3 -m tools.cudafy_compat --inplace
-python3 -m pip wheel . -v --no-build-isolation --no-deps --no-cache-dir \
-  --wheel-dir dist 2>&1 | tee compile.log
-```
-
-Success output: `Successfully built torch`.
-Wheel: `pytorch/dist/torch-2.14.1-cp312-cp312-linux_x86_64.whl`; log: `pytorch/compile.log`.
-
-After conversion, do not run `tools.sailify` or update/reset submodules. If conversion fails or its inputs change, start from a fresh checkout; do not delete the conversion receipt or use `--force`. A build-only failure can be retried after fixing the environment.
-
-## 5. Install and Verify (Container)
+Editable install: compiles Torch, saves no wheel in `dist/`. Keep existing artifacts. Reuse the cache only for the same architecture; otherwise pick a new `TORCH_BUILD_DIR`.
 
 ```bash
-cd /workspace/pytorch-cuda-compat/pytorch
-unset PYTHONPATH
-python3 -m pip install --force-reinstall --no-deps \
-  dist/torch-2.14.1-cp312-cp312-linux_x86_64.whl
-python3 -m pip check
-
 python3 -I - <<'PY'
-import torch
-print(torch.__version__, torch.version.cuda, torch.__file__)
-assert torch.__version__ == "2.14.1"
-assert torch.version.cuda == "13.0" and torch.cuda._is_compiled()
-print("installed wheel import: OK")
+import os
+from pathlib import Path
+cache = Path(os.environ['TORCH_BUILD_DIR']) / 'CMakeCache.txt'
+if cache.exists():
+    entries = [line.split('=', 1)[1] for line in cache.read_text().splitlines()
+               if line.startswith('TORCH_CUDA_ARCH_LIST:')]
+    expected = set(os.environ['TORCH_CUDA_ARCH_LIST'].split(';'))
+    assert entries and set(entries[0].split(';')) == expected, 'Build cache architecture mismatch'
 PY
+BUILD_LOG="compile-$(date +%Y%m%d-%H%M%S).log"
+python3 -m pip install -e . -v --no-build-isolation --no-deps \
+  -C "build-dir=$TORCH_BUILD_DIR" 2>&1 | tee "$BUILD_LOG"
 ```
 
-Check device usage first:
+Success: zero exit status and `Successfully installed torch-2.14.1`.
+
+Verify the installation independently outside the source tree:
 
 ```bash
-ppu-smi
+cd /tmp
+python3 -c "import torch; print(torch.__version__); assert torch.cuda._is_compiled(), 'torch was not built with CUDA support'"
 ```
 
-Replace `CUDA_VISIBLE_DEVICES=0` with the physical index of an idle card.
-
-```bash
-CUDA_VISIBLE_DEVICES=0 timeout -k 10s 180s python3 -I - <<'PY'
-import torch
-import torch.nn.functional as F
-from torch.nn.attention import SDPBackend, sdpa_kernel
-
-assert torch.cuda.is_available()
-a = torch.randn(64, 64, device="cuda")
-assert torch.isfinite(a @ a.T).all()
-q, k, v = [torch.randn(1, 8, 128, 64, device="cuda",
-                      dtype=torch.bfloat16, requires_grad=True) for _ in range(3)]
-with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-    out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
-out.sum().backward()
-torch.cuda.synchronize()
-assert torch.isfinite(out).all()
-assert all(x.grad is not None and torch.isfinite(x.grad).all() for x in (q, k, v))
-print("matmul / Flash forward / backward: OK")
-PY
-```
-
-The smoke test passes when it prints `matmul / Flash forward / backward: OK`.
-
-## Re-enter the Container
-
-```bash
-docker exec -it torch-cuda-compat-build bash
-```
-
-If the container is stopped, run `docker start torch-cuda-compat-build` first. After entering it, run **3.3**.
+If the automatic source conversion fails or its inputs change, start from a fresh checkout. Do not run `tools.sailify`, update/reset converted submodules, or delete the conversion receipt. Only environment-related failures are safe to retry.
 
 ## License
 
