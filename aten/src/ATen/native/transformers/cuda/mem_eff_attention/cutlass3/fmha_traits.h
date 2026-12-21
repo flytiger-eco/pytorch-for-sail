@@ -15,6 +15,10 @@
 #include <cute/atom/copy_traits_ppu0010_aiu.hpp>
 #include <cute/atom/copy_traits_ppu0015_aiu.hpp>
 #include <cute/atom/mma_traits_ppu0010.hpp>
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+#include <cute/arch/mma_ppu0015.hpp>
+#include <cute/atom/mma_traits_ppu0015.hpp>
+#endif
 
 #include <cutlass/array.h>
 #include <cutlass/cutlass.h>
@@ -26,6 +30,30 @@
 namespace mem_eff_cutlass3 {
 
 using namespace cute;
+
+// MMA atom per arch. The PPU0010 (arch 100) and PPU0015 (arch 150) tensor
+// cores use different per-thread A/B/C register layouts, so the atom must
+// match the arch the TU is compiled for; the smem->reg copy atoms and
+// convert_layout_acc_rowcol are keyed off the same arch.
+// Mirrors flex-flash-attention hopper/mainloop_fwd_sm80.hpp (kMinComputeCapability >= 89).
+template <typename Element>
+using FmhaMmaAtomArch = std::conditional_t<
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+    std::is_same_v<Element, float>,
+    MMA_Atom<PPU0015_16x16x8_F32F32F32F32_TN>,
+    std::conditional_t<
+        std::is_same_v<Element, cutlass::half_t>,
+        MMA_Atom<PPU0015_16x16x16_F32F16F16F32_TN>,
+        MMA_Atom<PPU0015_16x16x16_F32BF16BF16F32_TN>>
+#else
+    std::is_same_v<Element, float>,
+    MMA_Atom<FmhaF32_16x16x8_TN>,
+    std::conditional_t<
+        std::is_same_v<Element, cutlass::half_t>,
+        MMA_Atom<PPU0010_16x16x16_F32F16F16F32_TN>,
+        MMA_Atom<PPU0010_16x16x16_F32BF16BF16F32_TN>>
+#endif
+    >;
 
 // Tile table for the 16-bit forward path, following the PPU 810E (arch 80)
 // geometry of flex-flash-attention tile_size_fwd_ppu.
@@ -120,13 +148,7 @@ struct FmhaFwdTraits {
   using TileShape_MNK = Shape<Int<kBlockM>, Int<kBlockN>, Int<kHeadDim>>;
   using TileShape_MNK_PV = Shape<Int<kBlockM>, Int<kHeadDimV>, Int<kBlockN>>;
 
-  using MMA_Atom_Arch = std::conditional_t<
-      std::is_same_v<Element, float>,
-      MMA_Atom<FmhaF32_16x16x8_TN>,
-      std::conditional_t<
-          std::is_same_v<Element, cutlass::half_t>,
-          MMA_Atom<PPU0010_16x16x16_F32F16F16F32_TN>,
-          MMA_Atom<PPU0010_16x16x16_F32BF16BF16F32_TN>>>;
+  using MMA_Atom_Arch = FmhaMmaAtomArch<Element>;
 
   static constexpr int kMmaK = std::is_same_v<Element, float> ? 8 : 16;
   using TiledMma = TiledMMA<MMA_Atom_Arch, Layout<Shape<Int<kNWarps>, _1, _1>>,
@@ -252,13 +274,7 @@ struct FmhaBwdTraits {
   using TileShape_MNK = Shape<Int<kBlockM>, Int<kBlockN>, Int<kHeadDim>>;
   using TileShape_MNKV = Shape<Int<kBlockM>, Int<kBlockN>, Int<kHeadDimV>>;
 
-  using MMA_Atom_Arch = std::conditional_t<
-      std::is_same_v<Element, float>,
-      MMA_Atom<FmhaF32_16x16x8_TN>,
-      std::conditional_t<
-          std::is_same_v<Element, cutlass::half_t>,
-          MMA_Atom<PPU0010_16x16x16_F32F16F16F32_TN>,
-          MMA_Atom<PPU0010_16x16x16_F32BF16BF16F32_TN>>>;
+  using MMA_Atom_Arch = FmhaMmaAtomArch<Element>;
 
   static constexpr int kMmaK = std::is_same_v<Element, float> ? 8 : 16;
   using TiledMma = TiledMMA<MMA_Atom_Arch, Layout<Shape<Int<kNWarps>, _1, _1>>,

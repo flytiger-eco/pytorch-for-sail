@@ -484,12 +484,26 @@ CUTLASS_DEVICE void fmha_fwd_device(FmhaFwdParams const& params, char* smem_raw)
           smem_tiled_copy_Q, smem_tiled_copy_V, smem_thr_copy_Q, smem_thr_copy_V,
           nullptr);
     } else {
-      constexpr int kAccNumel = decltype(size(tSrS))::value;
-      cutlass::Array<Element, kAccNumel> tOrP_acc_storage;
-      convert_acc<Element>(tSrS, tOrP_acc_storage);
-      Tensor tOrP = make_tensor(
-          make_rmem_ptr<Element>(tOrP_acc_storage.data()),
-          make_layout(get<0>(tSrQ.layout()), get<1>(tSrS.layout()), get<2>(tSrS.layout())));
+      // P (softmax probabilities) is the A operand of the PV gemm and must be
+      // in the arch A register layout. On PPU0015 the fp32 accumulator layout
+      // already equals the 16-bit A layout, so only the type is converted.
+      // On PPU0010 the identity-MMA conversion in convert_acc also rearranges
+      // the registers into the A layout.
+      [[maybe_unused]] constexpr int kAccNumel = decltype(size(tSrS))::value;
+      [[maybe_unused]] cutlass::Array<Element, kAccNumel> tOrP_acc_storage;
+      Tensor tOrP = [&]() -> auto {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+        Tensor tOrP_acc = make_tensor(tSrS.data(), convert_layout_acc_Aregs<TiledMma>(tSrS.layout()));
+        Tensor tOrP_out = make_tensor_like<Element>(tOrP_acc);
+        convert_type_out(tOrP_acc, tOrP_out);
+        return tOrP_out;
+#else
+        convert_acc<Element>(tSrS, tOrP_acc_storage);
+        return make_tensor(
+            make_rmem_ptr<Element>(tOrP_acc_storage.data()),
+            make_layout(get<0>(tSrQ.layout()), get<1>(tSrS.layout()), get<2>(tSrS.layout())));
+#endif
+      }();
 
       cp_async_wait<1>();
       __syncthreads();
