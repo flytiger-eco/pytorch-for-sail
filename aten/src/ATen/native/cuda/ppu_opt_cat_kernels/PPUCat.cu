@@ -136,14 +136,11 @@ bool try_launch_cat_opt(
       !out.is_contiguous() || out.is_neg() || out.is_conj()) {
     return false;
   }
-  const auto* prop = at::cuda::getCurrentDeviceProperties();
-  if (!((prop->major == 8 && prop->minor == 9) ||
-        (prop->major == 9 && prop->minor == 0))) {
-    return false;
-  }
-  // Pinned metadata freed during graph capture is never recycled by the
-  // caching host allocator, so repeated captures would leak pinned memory.
-  if (at::cuda::currentStreamCaptureStatus() != at::cuda::CaptureStatus::None) {
+  // Cheap host-side rejections first, so native paths (non-last-dim or
+  // fully contiguous cats) never pay for device/capture runtime queries.
+  const int64_t nDims = out.dim();
+  // Only the last-dim concat with row-contiguous inputs is handled.
+  if (dim != nDims - 1 || nDims - 1 > kMaxLeadingDims) {
     return false;
   }
   // Fully contiguous inputs already hit the faster native vectorized path;
@@ -158,14 +155,19 @@ bool try_launch_cat_opt(
   if (all_contiguous) {
     return false;
   }
+  const auto* prop = at::cuda::getCurrentDeviceProperties();
+  if (!((prop->major == 8 && prop->minor == 9) ||
+        (prop->major == 9 && prop->minor == 0))) {
+    return false;
+  }
+  // Pinned metadata freed during graph capture is never recycled by the
+  // caching host allocator, so repeated captures would leak pinned memory.
+  if (at::cuda::currentStreamCaptureStatus() != at::cuda::CaptureStatus::None) {
+    return false;
+  }
   // Pure byte copy: any dtype works as long as all inputs match the output.
   const auto dtype = out.scalar_type();
   const int64_t elem_size = out.element_size();
-  const int64_t nDims = out.dim();
-  // Only the last-dim concat with row-contiguous inputs is handled.
-  if (dim != nDims - 1 || nDims - 1 > kMaxLeadingDims) {
-    return false;
-  }
   const int64_t n_leading = nDims - 1;
   int64_t rows = 1;
   for (int64_t d = 0; d < n_leading; ++d) {

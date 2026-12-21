@@ -127,18 +127,33 @@ class TestCatStridedRow(TestCase):
     def test_graph_capture_fallback(self, device):
         if not getattr(torch.version, "ppu", None):
             self.skipTest("requires a USE_PPU build")
+        if (
+            torch.profiler.ProfilerActivity.CUDA
+            not in torch.profiler.supported_activities()
+        ):
+            self.skipTest("requires CUDA kernel tracing")
         dtype = torch.bfloat16
         a = strided_view([1024, 128], [256, 1], device, dtype)
         b = strided_view([1024, 64], [0, 1], device, dtype)
         expected = torch.cat([a.cpu(), b.cpu()], dim=-1).to(device)
-        # Warm up the native fallback path outside capture.
+        # Warm up allocations outside capture; this call may use the fast path.
         torch.cat([a, b], dim=-1)
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
+        # Correct replay alone cannot prove the capture guard: without it the
+        # graph would still replay correctly while leaking pinned metadata.
+        # Assert routing on replay instead: the graph baked at capture time
+        # must contain the native cat kernel, never ppu_cat_row_*.
         with torch.cuda.graph(graph):
             result = torch.cat([a, b], dim=-1)
-        graph.replay()
-        torch.cuda.synchronize()
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CUDA]
+        ) as prof:
+            graph.replay()
+            torch.cuda.synchronize()
+        names = [e.name for e in prof.events()]
+        self.assertFalse(any("ppu_cat_row_" in n for n in names), names)
+        self.assertTrue(any("CatArrayBatchedCopy" in n for n in names), names)
         self.assertEqual(result, expected, atol=0, rtol=0)
 
     @onlyCUDA
