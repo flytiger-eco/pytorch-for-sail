@@ -37,10 +37,10 @@ on:
         type: string
         default: '[""]'
       sdk_versions:
-        description: 'JSON array; allowed values: 2.1.1, 2.2.1'
+        description: 'JSON array; allowed values: 2.2.2'
         required: false
         type: string
-        default: '["2.2.1"]'
+        default: '["2.2.2"]'
       branch:
         description: 'Source ref; defaults to the triggering commit'
         required: false
@@ -96,7 +96,7 @@ jobs:
       os_versions: ${{ inputs.os_versions || '["ubuntu2404"]' }}
       runtime_versions: ${{ inputs.runtime_versions || '["13.0.0"]' }}
       torch_versions: ${{ inputs.torch_versions || '[""]' }}
-      sdk_versions: ${{ inputs.sdk_versions || '["2.2.1"]' }}
+      sdk_versions: ${{ inputs.sdk_versions || '["2.2.2"]' }}
       branch: ${{ inputs.branch || '' }}
       package_version: ${{ inputs.package_version || '2.14.1' }}
       package_edition: ${{ inputs.package_edition || 'oe' }}

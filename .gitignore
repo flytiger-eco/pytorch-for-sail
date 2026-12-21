@@ -1,5 +1,4 @@
 work/
-/pytorch/
 build.log
 *.pyc
 __pycache__/
