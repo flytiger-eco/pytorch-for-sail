@@ -5,7 +5,9 @@
 
 #include <ATen/core/Tensor.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CUDAGraphsUtils.cuh>
 #include <ATen/native/Resize.h>
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/util/env.h>
 
@@ -139,6 +141,23 @@ bool try_launch_cat_opt(
         (prop->major == 9 && prop->minor == 0))) {
     return false;
   }
+  // Pinned metadata freed during graph capture is never recycled by the
+  // caching host allocator, so repeated captures would leak pinned memory.
+  if (at::cuda::currentStreamCaptureStatus() != at::cuda::CaptureStatus::None) {
+    return false;
+  }
+  // Fully contiguous inputs already hit the faster native vectorized path;
+  // bail out before any metadata work to keep that path overhead-free.
+  bool all_contiguous = true;
+  for (const auto& ref : tensors) {
+    if (!ref.get().is_contiguous()) {
+      all_contiguous = false;
+      break;
+    }
+  }
+  if (all_contiguous) {
+    return false;
+  }
   // Pure byte copy: any dtype works as long as all inputs match the output.
   const auto dtype = out.scalar_type();
   const int64_t elem_size = out.element_size();
@@ -172,8 +191,9 @@ bool try_launch_cat_opt(
   }
   int64_t col_offset = 0;
   int64_t max_chunks = 0;
+  int64_t max_chunks_per_row = 0;
+  int64_t min_chunks_per_row = std::numeric_limits<int64_t>::max();
   int64_t n_nonempty = 0;
-  bool any_noncontiguous = false;
   for (const auto& ref : tensors) {
     const auto& tensor = ref.get();
     if (tensor.scalar_type() != dtype || tensor.layout() != at::kStrided ||
@@ -191,7 +211,6 @@ bool try_launch_cat_opt(
     if (width == 0) {
       continue;
     }
-    any_noncontiguous |= !tensor.is_contiguous();
     // Row-contiguous in elements; byte alignment is handled by kernel choice.
     if (tensor.stride(nDims - 1) != 1 ||
         width > std::numeric_limits<int64_t>::max() / elem_size) {
@@ -219,12 +238,18 @@ bool try_launch_cat_opt(
       metadata.push_back(d < n_leading ? tensor.stride(d) * elem_size : 0);
     }
     col_offset += width_bytes;
-    max_chunks = std::max(
-        max_chunks, rows * ((width_bytes + kVecBytes - 1) / kVecBytes));
+    const int64_t chunks_per_row = (width_bytes + kVecBytes - 1) / kVecBytes;
+    max_chunks = std::max(max_chunks, rows * chunks_per_row);
+    max_chunks_per_row = std::max(max_chunks_per_row, chunks_per_row);
+    min_chunks_per_row = std::min(min_chunks_per_row, chunks_per_row);
     ++n_nonempty;
   }
-  if (col_offset != out_width_bytes || max_chunks == 0 || !any_noncontiguous) {
-    // Fully contiguous inputs already hit the native vectorized path.
+  if (col_offset != out_width_bytes || max_chunks == 0) {
+    return false;
+  }
+  // grid.x is sized by the widest input; highly skewed widths would launch
+  // mostly-idle blocks for the narrow ones. Keep the native fallback there.
+  if (max_chunks_per_row > 64 * min_chunks_per_row) {
     return false;
   }
   const int64_t num_blocks = (max_chunks + kThreads - 1) / kThreads;
@@ -233,12 +258,20 @@ bool try_launch_cat_opt(
     return false;
   }
 
-  auto packed_cpu = at::empty(
-      {static_cast<int64_t>(metadata.size())},
-      at::TensorOptions().dtype(at::kLong).pinned_memory(true));
-  std::memcpy(packed_cpu.mutable_data_ptr<int64_t>(), metadata.data(),
-              metadata.size() * sizeof(int64_t));
-  auto packed = packed_cpu.to(out.device(), /*non_blocking=*/true);
+  // Metadata allocations are best-effort: if they fail (e.g. device OOM with
+  // preallocated inputs/out), fall back to the native path, which needs no
+  // extra allocation.
+  Tensor packed;
+  try {
+    auto packed_cpu = at::empty(
+        {static_cast<int64_t>(metadata.size())},
+        at::TensorOptions().dtype(at::kLong).pinned_memory(true));
+    std::memcpy(packed_cpu.mutable_data_ptr<int64_t>(), metadata.data(),
+                metadata.size() * sizeof(int64_t));
+    packed = packed_cpu.to(out.device(), /*non_blocking=*/true);
+  } catch (const c10::OutOfMemoryError&) {
+    return false;
+  }
   const auto* device_metadata = packed.const_data_ptr<int64_t>();
   const dim3 grid(static_cast<unsigned>(num_blocks),
                   static_cast<unsigned>(n_nonempty));
