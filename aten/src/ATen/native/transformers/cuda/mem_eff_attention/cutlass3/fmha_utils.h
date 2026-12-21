@@ -108,6 +108,27 @@ CUTLASS_DEVICE auto convert_layout_acc_rowcol(Layout0 acc_layout) {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
+// Reinterpret the fp32 accumulator fragment as the A-operand registers of the
+// PPU0015 16x16x16 MMA (its A layout equals the C layout for 16-bit inputs),
+// so the softmax probabilities feed the PV gemm from registers. Only the
+// rank<0> == 3 (PPU0015 / SM90) layout is handled; PPU0010 keeps the
+// identity-MMA conversion in convert_acc.
+// Ported from flex-flash-attention hopper/utils.h convert_layout_acc_Aregs.
+template <typename TiledMma, typename Layout0>
+CUTLASS_DEVICE auto convert_layout_acc_Aregs(Layout0 acc_layout) {
+  static_assert(decltype(rank<0>(acc_layout))::value == 3, "PPU0015 accumulator layout expected");
+  static_assert(decltype(size<0, 0>(acc_layout))::value == 2);
+  static_assert(decltype(size<0, 1>(acc_layout))::value == 2);
+  static_assert(decltype(rank(acc_layout))::value == 3);
+  static_assert(sizeof(typename TiledMma::ValTypeA) == 2, "Only 16-bit A operands are supported");
+  auto l = logical_divide(get<0, 2>(acc_layout), Tile<_2>{});  // ((2, N / 16))
+  return make_layout(make_layout(get<0, 0>(acc_layout), get<0, 1>(acc_layout), get<0, 0>(l)),
+                    get<1>(acc_layout),
+                    coalesce(make_layout(get<0, 1>(l), get<2>(acc_layout))));
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
 template <typename To_type, int Numel, typename Engine, typename Layout>
 inline __device__ void convert_acc(
     Tensor<Engine, Layout> const& tensor,
