@@ -259,18 +259,18 @@ efficient_attention_forward_cutlass_origin(
         "efficient_attention_forward_cutlass_origin (cutlass3): ", name,
         " must be a positive multiple of ", kHeadDimAlign, " and <= ",
         kMaxHeadDim, " (got ", dim, ")");
-    bool const supported = is_f32
-        ? (dim == 8 || dim == 16 || dim == 32 || dim == 64 || dim == 96 ||
-           dim == 128)
-        : (dim == 8 || dim == 16 || dim == 32 || dim == 64 || dim == 96 ||
-           dim == 128 || dim == 160 || dim == 192 || dim == 224 ||
-           dim == 256);
+    // f32 accepts any aligned head_dim: the launch pads it up to the next
+    // compiled instantiation (see fmha_fwd_f32.cu). The half-precision kernels
+    // are only instantiated for the sizes listed below.
+    bool const supported = is_f32 ||
+        (dim == 8 || dim == 16 || dim == 32 || dim == 64 || dim == 96 ||
+         dim == 128 || dim == 160 || dim == 192 || dim == 224 ||
+         dim == 256);
     TORCH_CHECK(
         supported,
         "efficient_attention_forward_cutlass_origin (cutlass3): ", name, " ",
         dim, " is not supported (supported: ",
-        is_f32 ? "{8, 16, 32, 64, 96, 128}"
-               : "{8, 16, 32, 64, 96, 128, 160, 192, 224, 256}",
+        "{8, 16, 32, 64, 96, 128, 160, 192, 224, 256}",
         ")");
   };
   validate_head_dim(head_dim, "head_dim");
@@ -616,18 +616,18 @@ mem_efficient_attention_backward_cutlass_origin(
         "mem_efficient_attention_backward_cutlass_origin (cutlass3): ", name,
         " must be a positive multiple of ", kHeadDimAlign, " and <= ",
         kMaxHeadDim, " (got ", dim, ")");
-    bool const supported = is_f32
-        ? (dim == 8 || dim == 16 || dim == 32 || dim == 64 || dim == 96 ||
-           dim == 128)
-        : (dim == 8 || dim == 16 || dim == 32 || dim == 64 || dim == 96 ||
-           dim == 128 || dim == 160 || dim == 192 || dim == 224 ||
-           dim == 256);
+    // f32 accepts any aligned head_dim: the launch pads it up to the next
+    // compiled instantiation (see fmha_bwd_f32.cu). The half-precision kernels
+    // are only instantiated for the sizes listed below.
+    bool const supported = is_f32 ||
+        (dim == 8 || dim == 16 || dim == 32 || dim == 64 || dim == 96 ||
+         dim == 128 || dim == 160 || dim == 192 || dim == 224 ||
+         dim == 256);
     TORCH_CHECK(
         supported,
         "mem_efficient_attention_backward_cutlass_origin (cutlass3): ", name,
         " ", dim, " is not supported (supported: ",
-        is_f32 ? "{8, 16, 32, 64, 96, 128}"
-               : "{8, 16, 32, 64, 96, 128, 160, 192, 224, 256}",
+        "{8, 16, 32, 64, 96, 128, 160, 192, 224, 256}",
         ")");
   };
   validate_head_dim(head_dim, "head_dim");

@@ -11,7 +11,8 @@ Covers the M1/M2 scope:
   T4: dropout (philox contract vs bit-exact Python reference, seed/offset
       determinism, fwd/bwd recomputation consistency, p=0/p=1 edges).
   T5: M2 feature/edge coverage: window_size (local mask), seqlen_k (varlen),
-      head_dim 8/16/160/192/224/256 and >256 error, f32 (forward+backward),
+      head_dim 8/16/160/192/224/256 and >256 error, f32 (forward+backward,
+      including head dims that are padded up to the next instantiation),
       num_splits_key, bias_requires_grad (grad_bias), deterministic mode,
       CUDA graph capture seed/offset contract.
 
@@ -43,7 +44,9 @@ F32_BWD_ATOL = 5.0e-3
 
 DTYPES = (torch.float16, torch.bfloat16)
 HEAD_DIMS = (32, 64, 96, 128)
-F32_HEAD_DIMS = (8, 16, 32, 64, 96, 128)
+# 4/12/24/40/112 are not compiled instantiations: the launch pads them up to
+# the next one (16/16/32/64/128) and the kernels bound-check columns at runtime.
+F32_HEAD_DIMS = (4, 8, 12, 16, 24, 32, 40, 64, 96, 112, 128)
 EXT_HEAD_DIMS = (16, 160, 192, 224, 256)
 
 
@@ -358,6 +361,14 @@ class TestMemEffCutlass3Forward(unittest.TestCase):
         q160f, k160f, v160f = qkv_rand(160, torch.float32)
         with self.assertRaisesRegex(RuntimeError, "<= 128"):
             _run_forward(q160f, k160f, v160f)
+        # f32: any multiple of 4 up to 128 is accepted (padded dispatch), but
+        # the alignment and upper bound still apply.
+        q6f, k6f, v6f = qkv_rand(6, torch.float32)
+        with self.assertRaisesRegex(RuntimeError, "positive multiple of 4"):
+            _run_forward(q6f, k6f, v6f)
+        q132f, k132f, v132f = qkv_rand(132, torch.float32)
+        with self.assertRaisesRegex(RuntimeError, "<= 128"):
+            _run_forward(q132f, k132f, v132f)
         q160, k160, v160 = qkv_rand(160)
         with self.assertRaisesRegex(
                 RuntimeError, "only float16, bfloat16 and float32"):
@@ -1528,7 +1539,8 @@ class TestMemEffCutlass3Features(unittest.TestCase):
         # nested SDPA).
         b, h, m, n = 1, 2, 33, 65
         for head_dim, head_dim_v in ((64, 32), (64, 96), (128, 64),
-                                     (32, 96), (8, 16)):
+                                     (32, 96), (8, 16), (32, 24),
+                                     (16, 4), (4, 16), (24, 20)):
             torch.manual_seed(863)
             scale = 1.0 / math.sqrt(head_dim)
             q = torch.randn(b, m, h, head_dim, device=DEVICE,
@@ -1654,6 +1666,49 @@ class TestMemEffCutlass3Features(unittest.TestCase):
             err = (got.double() - ref).abs().max().item()
             self.assertLessEqual(
                 err, F32_BWD_ATOL, f"f32 sdpa {name}_err={err}")
+
+    def test_f32_sdpa_padded_head_dim_forward_backward(self):
+        # Regression for upstream test_transformers.py: head_dim 4 (d_model 12 /
+        # nhead 3) and head_dim_v 24 (pytorch#176767) must run on the
+        # EFFICIENT_ATTENTION backend alone (MATH disabled), forward and backward.
+        for (b, h, m, n, d, dv) in ((2, 3, 7, 5, 4, 4), (1, 1, 16, 16, 32, 24),
+                                    (1, 2, 33, 65, 24, 20)):
+            torch.manual_seed(873)
+            scale = 1.0 / math.sqrt(d)
+            q = torch.randn(b, h, m, d, device=DEVICE, dtype=torch.float32,
+                            requires_grad=True)
+            k = torch.randn(b, h, n, d, device=DEVICE, dtype=torch.float32,
+                            requires_grad=True)
+            v = torch.randn(b, h, n, dv, device=DEVICE, dtype=torch.float32,
+                            requires_grad=True)
+            qr = q.detach().double().requires_grad_(True)
+            kr = k.detach().double().requires_grad_(True)
+            vr = v.detach().double().requires_grad_(True)
+            with torch.nn.attention.sdpa_kernel(
+                    [torch.nn.attention.SDPBackend.MATH]):
+                out_ref = torch.nn.functional.scaled_dot_product_attention(
+                    qr, kr, vr, is_causal=True, scale=scale)
+            with torch.nn.attention.sdpa_kernel(
+                    [torch.nn.attention.SDPBackend.EFFICIENT_ATTENTION]):
+                out = torch.nn.functional.scaled_dot_product_attention(
+                    q, k, v, is_causal=True, scale=scale)
+            torch.cuda.synchronize()
+            tag = f"f32 sdpa D={d} Dv={dv}"
+            self.assertEqual(tuple(out.shape), (b, h, m, dv), tag)
+            out_err = (out.double() - out_ref).abs().max().item()
+            self.assertLessEqual(out_err, F32_FWD_ATOL, f"{tag} out={out_err}")
+            # One shared grad_out (contiguous, generated from the MATH output)
+            # so both backends solve the same adjoint problem.
+            grad_out = torch.randn_like(out_ref)
+            (dq_r, dk_r, dv_r) = torch.autograd.grad(
+                out_ref, (qr, kr, vr), grad_out)
+            dq, dk, dv = torch.autograd.grad(
+                out, (q, k, v), grad_out.float())
+            for name, got, ref in (("dq", dq, dq_r), ("dk", dk, dk_r),
+                                   ("dv", dv, dv_r)):
+                err = (got.double() - ref).abs().max().item()
+                self.assertLessEqual(
+                    err, F32_BWD_ATOL, f"{tag} {name}_err={err}")
 
     def test_num_splits_key_bitwise(self):
         b, h, m, n, d = 1, 2, 33, 65, 64
