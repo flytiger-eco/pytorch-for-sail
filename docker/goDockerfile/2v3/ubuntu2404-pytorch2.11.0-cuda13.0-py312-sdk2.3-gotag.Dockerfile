@@ -10,7 +10,7 @@ ARG SAIL_PIP_INDEX=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/
 ARG SAIL_PACKAGES="\
     torch==2.11.0+v0.4.0.ppu2.3 \
     torchvision==0.26.0+v0.1.0.ppu2.3 \
-    triton==3.6.0+v0.6.0.ppu2.3"
+    triton==3.6.0+v0.5.0.ppu2.3"
 
 ARG NCCL_VERSION=2.3.0
 ARG NCCL_OS=ubuntu2404

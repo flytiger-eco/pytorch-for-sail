@@ -8,7 +8,7 @@ ARG PYPI_INDEX_URL=https://mirrors.ustc.edu.cn/pypi/simple/
 ARG SAIL_PIP_INDEX=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple
 
 ARG SAIL_PACKAGES="\
-    torch==2.9.0+v0.4.0.ppu2.3 \
+    torch==2.9.0+v0.2.0.ppu2.3 \
     torchvision==0.24.0+v0.1.0.ppu2.3 \
     triton==3.5.0+v0.2.0.ppu2.2.0"
 
