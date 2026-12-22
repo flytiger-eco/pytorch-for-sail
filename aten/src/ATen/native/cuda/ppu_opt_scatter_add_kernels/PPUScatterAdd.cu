@@ -189,8 +189,11 @@ bool try_launch_scatter_add_opt(
   }
 
   // Query cached properties of the current device rather than caching the first device's eligibility.
+  // Admitted on sm89 (Zhenwu M890) and sm90 (Zhenwu V900).
   const auto* prop = at::cuda::getCurrentDeviceProperties();
-  if (prop->major != 8 || prop->minor != 9) {
+  const bool is_890 = (prop->major == 8 && prop->minor == 9);
+  const bool is_900 = (prop->major == 9 && prop->minor == 0);
+  if (!is_890 && !is_900) {
     return false;
   }
   int64_t inner = 1;
