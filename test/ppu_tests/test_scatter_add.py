@@ -30,6 +30,11 @@ from torch.testing._internal.common_utils import (
 _SCATTER_ADD_OPT_ENABLED = os.getenv("PYTORCH_DISABLE_PPU_SCATTER_ADD_OPT") != "1"
 
 
+def _ppu_opt_capability(cap):
+    # Keep in sync with the device gate in try_launch_scatter_add_opt.
+    return cap in ((8, 9), (9, 0))
+
+
 def _count_nonzero_chunked(tensor, chunk_size=1 << 20):
     # Keep bool/int64 reduction temporaries bounded without copying a large view.
     if not tensor.is_contiguous():
@@ -251,8 +256,8 @@ class TestPPUScatterAdd(TestCase):
     @parametrize("deterministic", [False, True])
     @parametrize("offset", [0, 1])
     def test_scatter_add_pair_nd_dispatch(self, device, dtype, index_dtype, index_layout, deterministic, offset):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(device) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(torch.cuda.get_device_capability(device)):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         shape = (3, 7, 5)
         source_shape = (5, 11, 7) if index_layout == "partial" else (3, 11, 5)
         index_shape = (2, 9, 4) if index_layout == "partial" else source_shape
@@ -285,8 +290,8 @@ class TestPPUScatterAdd(TestCase):
     @serialTest()
     @largeTensorTest("5GB")
     def test_scatter_add_pairs_nd_64bit_addressing(self, device, dtype):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(device) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(torch.cuda.get_device_capability(device)):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         size = (1 << 31) + 5
         output = torch.zeros((1, size, 1), device=device, dtype=dtype)
         source = torch.full((2, 7, 1), 0.125, device=device, dtype=dtype)
@@ -311,8 +316,8 @@ class TestPPUScatterAdd(TestCase):
     @parametrize("offset", [0, 1])
     @parametrize("deterministic", [False, True])
     def test_scatter_add_pair_fastpath_dispatch(self, device, dtype, index_dtype, shape, dim, index_layout, offset, deterministic):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(device) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(torch.cuda.get_device_capability(device)):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         output_shape = list(shape)
         output_shape[dim] = 7
         source = torch.full(shape, 0.125, device=device, dtype=dtype)
@@ -364,8 +369,8 @@ class TestPPUScatterAdd(TestCase):
     @parametrize("index_layout", ["broadcast", "dense_same", "dense_mixed", "strided"])
     @parametrize("dim", [0, -2])
     def test_gather_pair_fastpath_backward_dispatch(self, device, dtype, index_dtype, index_layout, dim):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(device) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(torch.cuda.get_device_capability(device)):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         leaf = torch.zeros((7, 8), device=device, dtype=dtype, requires_grad=True)
         grad = torch.full((11, 8), 0.125, device=device, dtype=dtype)
         index = (torch.arange(11, device=device, dtype=index_dtype) * 3 % 7).reshape(11, 1).expand_as(grad)
@@ -400,8 +405,8 @@ class TestPPUScatterAdd(TestCase):
     @serialTest()
     @largeTensorTest("5GB")
     def test_scatter_add_pair_fastpath_64bit_addressing(self, device, dtype, index_dtype, index_layout):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(device) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(torch.cuda.get_device_capability(device)):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         rows = (1 << 28) + 1
         output = torch.zeros((rows, 8), device=device, dtype=dtype)
         source = torch.full((2, 8), 0.125, device=device, dtype=dtype)
@@ -440,8 +445,8 @@ class TestPPUScatterAdd(TestCase):
     @parametrize("other_disable", [None, "1"])
     @parametrize("index_layout", ["broadcast", "dense"])
     def test_scatter_add_pair_disable_env(self, device, dtype, disable, other_disable, index_layout):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(device) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(torch.cuda.get_device_capability(device)):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         env = os.environ.copy()
         for name in ("PYTORCH_DISABLE_PPU_SCATTER_ADD_OPT", "PYTORCH_DISABLE_PPU_INDEX_ADD_OPT"):
             env.pop(name, None)
@@ -552,7 +557,7 @@ class TestPPUScatterAdd(TestCase):
         expected = output.float().cpu().scatter_add(0, index.long().cpu(), source.float().cpu()).to(dtype)
         source_before, index_before = source.clone(), index.clone()
         kernels = self._profile_scatter_add_pair(output, index, source)
-        eligible = bool(getattr(torch.version, "ppu", None)) and torch.cuda.get_device_capability(device) == (8, 9)
+        eligible = bool(getattr(torch.version, "ppu", None)) and _ppu_opt_capability(torch.cuda.get_device_capability(device))
         hit = eligible and _SCATTER_ADD_OPT_ENABLED and case in ("base", "offset2", "mixed_pairs")
         self._assert_scatter_add_pair_route(kernels, hit, index_dtype)
         self.assertEqual(output.cpu().view(torch.int16), expected.view(torch.int16))
@@ -565,8 +570,8 @@ class TestPPUScatterAdd(TestCase):
     @serialTest()
     @largeTensorTest("10GB")
     def test_scatter_add_pair_source_64bit(self, device, dtype, index_dtype):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(device) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(torch.cuda.get_device_capability(device)):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         width = (1 << 30) + 2
         source = torch.full((2, width), 0.125, device=device, dtype=dtype)
         output = torch.zeros((1, width), device=device, dtype=dtype)
@@ -590,8 +595,8 @@ class TestPPUScatterAdd(TestCase):
     @serialTest()
     @largeTensorTest("20GB")
     def test_scatter_add_pair_index_stride_64bit(self, device, dtype, index_dtype):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(device) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(torch.cuda.get_device_capability(device)):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         span = (1 << 31) + 1
         storage = torch.empty(span + 1, device=device, dtype=index_dtype)
         rows = storage.as_strided((2,), (span,))
@@ -628,8 +633,8 @@ class TestPPUScatterAdd(TestCase):
     @parametrize("index_dtype", [torch.int32, torch.int64])
     @parametrize("index_layout", ["broadcast", "dense_same", "dense_mixed"])
     def test_scatter_add_pair_special_values(self, device, dtype, index_dtype, index_layout):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(device) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(torch.cuda.get_device_capability(device)):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         values, ids, initial, expected = self._make_scatter_add_special_case(dtype, index_layout)
         if index_layout == "broadcast":
             index = ids[:, :1].to(device=device, dtype=index_dtype).expand_as(values)
@@ -652,8 +657,8 @@ class TestPPUScatterAdd(TestCase):
     @parametrize("index_layout", ["broadcast", "dense_same", "dense_split", "dense_mixed"])
     @parametrize("api", ["inplace", "functional", "out"])
     def test_scatter_add_pair_unselected_negative_zero(self, device, dtype, index_dtype, index_layout, api):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(device) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(torch.cuda.get_device_capability(device)):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         initial = torch.zeros((2, 4), dtype=dtype)
         # These low lanes are never selected, even when their paired high lanes are.
         initial[0, ::2] = -0.0
@@ -686,8 +691,8 @@ class TestPPUScatterAdd(TestCase):
     @dtypes(torch.float16, torch.bfloat16)
     @parametrize("case", ["empty_index", "empty_inner", "bad_shape", "bad_dtype", "overlap"])
     def test_scatter_add_pair_boundary_contract(self, device, dtype, case):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(device) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(torch.cuda.get_device_capability(device)):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         output = torch.zeros((2, 8), device=device, dtype=dtype)
         source = torch.full_like(output, 0.125)
         index = torch.arange(2, device=device).reshape(2, 1).expand_as(source)
@@ -723,8 +728,8 @@ class TestPPUScatterAdd(TestCase):
     @parametrize("bad", [-1, 2])
     @parametrize("lane", [0, 1])
     def test_scatter_add_pair_invalid_index_subprocess(self, device, dtype, bad, lane):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(device) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(torch.cuda.get_device_capability(device)):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         script = textwrap.dedent(r"""
             import sys
             import torch
