@@ -16,7 +16,9 @@ Covers the M1/M2 scope:
       num_splits_key, bias_requires_grad (grad_bias), deterministic mode,
       CUDA graph capture seed/offset contract.
   T6: multi-device guard (needs >=2 devices): every tensor handed to the
-      kernels must share query's device; cross-device inputs are rejected.
+      kernels must share query's device; cross-device inputs are rejected
+      (philox seed/offset only inside CUDA graph capture, where the kernel
+      dereferences them; outside capture they live on CPU by contract).
 
 The tests set SDPA_BACKEND_MEM_EFFI_CE / PPU_SDPA_BACKEND_MEM_EFFI_CE=1 so the
 PPU SDPA dispatch uses the cutlass3 origin entry points on 810E.
@@ -1899,6 +1901,10 @@ class TestMemEffCutlass3DeviceMismatch(unittest.TestCase):
     kernel ("Expected all tensors to be on the same device"), but it does not
     cover seqlen_k (forward/backward) nor cu_seqlens_q/k in the backward, which
     is why the kernel-side checks exist. Both messages are accepted here.
+
+    The philox seed/offset tensors are special: outside CUDA graph capture they
+    live on CPU by contract and are read on the host, so only the captured
+    path (kernel dereferences the device pointers) requires the query device.
     """
 
     def _inputs(self, device, varlen=False):
@@ -2025,6 +2031,53 @@ class TestMemEffCutlass3DeviceMismatch(unittest.TestCase):
         self.assertEqual(dq.device, q.device)
         self.assertEqual(dk.device, q.device)
         self.assertEqual(dv.device, q.device)
+
+    def test_captured_dropout_philox_on_other_device(self):
+        other = "cuda:1"
+        q, k, v, _, _, _, m, n, scale = self._inputs(DEVICE)
+        p = 0.25
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            _run_forward(q, k, v, None, None, None, None, None, 0, scale,
+                         dropout_p=p)
+        torch.cuda.current_stream().wait_stream(s)
+
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            out, lse, seed_t, offset_t, _, _ = _run_forward(
+                q, k, v, None, None, None, None, None, 0, scale, dropout_p=p)
+        self.assertTrue(seed_t.is_cuda and offset_t.is_cuda)
+        grad_out = torch.randn_like(out)
+        seed_other = seed_t.to(other)
+        offset_other = offset_t.to(other)
+
+        # Outside capture the seed/offset are read on the host, so tensors on
+        # another device are still accepted.
+        dq, dk, dv, _ = _run_backward(
+            grad_out, q, k, v, None, out, lse, seed_other, offset_other,
+            None, None, m, n, 0, scale, dropout_p=p)
+        torch.cuda.synchronize()
+        self.assertTrue(bool(torch.isfinite(dq).all().item()))
+
+        # Inside capture the kernel dereferences the device pointers, so a
+        # tensor on another device must be rejected before the launch.
+        for names, seed_arg, offset_arg in (
+                (("philox_seed",), seed_other, offset_t),
+                (("philox_offset",), seed_t, offset_other),
+                (("philox_seed",), seed_other, offset_other)):
+            with self.subTest(tensor="/".join(names)):
+                g2 = torch.cuda.CUDAGraph()
+                with self.assertRaisesRegex(
+                        RuntimeError, "same device") as ctx:
+                    with torch.cuda.graph(g2):
+                        _run_backward(
+                            grad_out, q, k, v, None, out, lse, seed_arg,
+                            offset_arg, None, None, m, n, 0, scale, dropout_p=p)
+                msg = str(ctx.exception)
+                self.assertTrue(
+                    any(name in msg for name in names),
+                    f"error message should name one of {names}, got: {msg}")
 
 
 if __name__ == "__main__":
