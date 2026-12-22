@@ -157,6 +157,11 @@ jobs:
             echo "- Build: ${BUILD_RUN_URL}"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Prepare PyTorch test sources
+        shell: bash
+        run: |
+          bash scripts/setup.sh
+
       - name: "810E (1 PPU) CUDA smoke tests"
         uses: flytiger-eco/shared-workflows/cluster-task@main
         with:
@@ -284,6 +289,11 @@ jobs:
             echo "- Wheel: \`${wheel_name}\`"
             echo "- Build: ${BUILD_RUN_URL}"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare PyTorch test sources
+        shell: bash
+        run: |
+          bash scripts/setup.sh
 
       - name: "810E (1 PPU) CUDA inductor performance tests"
         uses: flytiger-eco/shared-workflows/cluster-task@main
