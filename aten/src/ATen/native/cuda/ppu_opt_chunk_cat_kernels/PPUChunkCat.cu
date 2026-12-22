@@ -120,8 +120,9 @@ bool try_launch_chunk_cat_opt(
     return false;
   }
   const auto* prop = at::cuda::getCurrentDeviceProperties();
-  if (prop->major != 8 || prop->minor != 9 ||
-      num_chunks > prop->maxGridSize[1]) {
+  const bool is_890 = (prop->major == 8 && prop->minor == 9);
+  const bool is_900 = (prop->major == 9 && prop->minor == 0);
+  if ((!is_890 && !is_900) || num_chunks > prop->maxGridSize[1]) {
     return false;
   }
   for (const auto& tensor : tensors) {
