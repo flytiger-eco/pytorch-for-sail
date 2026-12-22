@@ -86,6 +86,20 @@ void check_cutlass3_gmem_16b_aligned(
       " elements (16 bytes) for cp.async");
 }
 
+// Every tensor is handed to the kernels as a raw device pointer under
+// CUDAGuard(query.device()), so a tensor that lives on another device would be
+// dereferenced through the wrong device instead of failing with a clear error.
+void check_cutlass3_same_device(
+    const at::Tensor& t,
+    const at::Tensor& query,
+    const char* name,
+    const char* op) {
+  TORCH_CHECK(
+      t.device() == query.device(),
+      op, ": ", name, " must be on the same device as query (query: ",
+      query.device(), ", ", name, ": ", t.device(), ")");
+}
+
 // The varlen kernels derive each segment length from the cu_seqlens arrays,
 // while max_seqlen_q/max_seqlen_k only size the launch grid and the LSE
 // allocation. A maximum smaller than the largest segment leaves output rows
@@ -219,6 +233,16 @@ efficient_attention_forward_cutlass_origin(
     TORCH_CHECK(seqstart_q->dim() == 1 && seqstart_k->dim() == 1);
     CHECK_NOSPARSE_CONTIGUOUS_CUDA((*seqstart_q));
     CHECK_NOSPARSE_CONTIGUOUS_CUDA((*seqstart_k));
+    check_cutlass3_same_device(
+        *seqstart_q,
+        query,
+        "cu_seqlens_q",
+        "efficient_attention_forward_cutlass_origin (cutlass3)");
+    check_cutlass3_same_device(
+        *seqstart_k,
+        query,
+        "cu_seqlens_k",
+        "efficient_attention_forward_cutlass_origin (cutlass3)");
     TORCH_CHECK(seqstart_q->size(0) == seqstart_k->size(0));
     TORCH_CHECK(seqstart_q->size(0) >= 1);
     TORCH_CHECK(query.size(0) == 1, "cu_seqlen only supports batch_size=1");
@@ -234,6 +258,16 @@ efficient_attention_forward_cutlass_origin(
   CHECK_NOSPARSE_LASTCONTIGUOUS_CUDA(query);
   CHECK_NOSPARSE_LASTCONTIGUOUS_CUDA(key);
   CHECK_NOSPARSE_LASTCONTIGUOUS_CUDA(value);
+  check_cutlass3_same_device(
+      key,
+      query,
+      "key",
+      "efficient_attention_forward_cutlass_origin (cutlass3)");
+  check_cutlass3_same_device(
+      value,
+      query,
+      "value",
+      "efficient_attention_forward_cutlass_origin (cutlass3)");
 
   const auto dtype = query.scalar_type();
   TORCH_CHECK(
@@ -301,6 +335,11 @@ efficient_attention_forward_cutlass_origin(
         "efficient_attention_forward_cutlass_origin (cutlass3): seqlen_k must "
         "be a 1-D tensor, got dim=", sk.dim());
     CHECK_NOSPARSE_LASTCONTIGUOUS_CUDA(sk);
+    check_cutlass3_same_device(
+        sk,
+        query,
+        "seqlen_k",
+        "efficient_attention_forward_cutlass_origin (cutlass3)");
     TORCH_CHECK(
         sk.scalar_type() == at::ScalarType::Int,
         "efficient_attention_forward_cutlass_origin (cutlass3): seqlen_k must "
@@ -414,6 +453,11 @@ efficient_attention_forward_cutlass_origin(
       const auto& b = bias.value();
       TORCH_CHECK(b.dim() == 4, "Bias expected in BMHK format");
       CHECK_NOSPARSE_LASTCONTIGUOUS_CUDA(b);
+      check_cutlass3_same_device(
+          b,
+          query,
+          "attn_bias",
+          "efficient_attention_forward_cutlass_origin (cutlass3)");
       TORCH_CHECK(
           b.scalar_type() == query.scalar_type(),
           "invalid dtype for bias - should match query's dtype");
@@ -588,6 +632,26 @@ mem_efficient_attention_backward_cutlass_origin(
   CHECK_NOSPARSE_LASTCONTIGUOUS_CUDA(key);
   CHECK_NOSPARSE_LASTCONTIGUOUS_CUDA(value);
   CHECK_NOSPARSE_LASTCONTIGUOUS_CUDA(out);
+  check_cutlass3_same_device(
+      grad_out,
+      query,
+      "grad_out",
+      "mem_efficient_attention_backward_cutlass_origin (cutlass3)");
+  check_cutlass3_same_device(
+      key,
+      query,
+      "key",
+      "mem_efficient_attention_backward_cutlass_origin (cutlass3)");
+  check_cutlass3_same_device(
+      value,
+      query,
+      "value",
+      "mem_efficient_attention_backward_cutlass_origin (cutlass3)");
+  check_cutlass3_same_device(
+      out,
+      query,
+      "out",
+      "mem_efficient_attention_backward_cutlass_origin (cutlass3)");
 
   TORCH_CHECK(
       query.scalar_type() == key.scalar_type() &&
@@ -662,6 +726,16 @@ mem_efficient_attention_backward_cutlass_origin(
     TORCH_CHECK(cu_seqlens_q->dim() == 1 && cu_seqlens_k->dim() == 1);
     CHECK_NOSPARSE_CONTIGUOUS_CUDA((*cu_seqlens_q));
     CHECK_NOSPARSE_CONTIGUOUS_CUDA((*cu_seqlens_k));
+    check_cutlass3_same_device(
+        *cu_seqlens_q,
+        query,
+        "cu_seqlens_q",
+        "mem_efficient_attention_backward_cutlass_origin (cutlass3)");
+    check_cutlass3_same_device(
+        *cu_seqlens_k,
+        query,
+        "cu_seqlens_k",
+        "mem_efficient_attention_backward_cutlass_origin (cutlass3)");
     TORCH_CHECK(cu_seqlens_q->size(0) == cu_seqlens_k->size(0));
     TORCH_CHECK(cu_seqlens_q->size(0) >= 1);
     TORCH_CHECK(query.size(0) == 1, "cu_seqlen only supports batch_size=1");
@@ -679,6 +753,11 @@ mem_efficient_attention_backward_cutlass_origin(
         "mem_efficient_attention_backward_cutlass_origin (cutlass3): seqlen_k "
         "must be a 1-D tensor, got dim=", sk.dim());
     CHECK_NOSPARSE_LASTCONTIGUOUS_CUDA(sk);
+    check_cutlass3_same_device(
+        sk,
+        query,
+        "seqlen_k",
+        "mem_efficient_attention_backward_cutlass_origin (cutlass3)");
     TORCH_CHECK(
         sk.scalar_type() == at::ScalarType::Int,
         "mem_efficient_attention_backward_cutlass_origin (cutlass3): seqlen_k "
@@ -718,6 +797,11 @@ mem_efficient_attention_backward_cutlass_origin(
     const auto& b = bias.value();
     TORCH_CHECK(b.dim() == 4, "Bias expected in BMHK format");
     CHECK_NOSPARSE_LASTCONTIGUOUS_CUDA(b);
+    check_cutlass3_same_device(
+        b,
+        query,
+        "attn_bias",
+        "mem_efficient_attention_backward_cutlass_origin (cutlass3)");
     TORCH_CHECK(
         b.scalar_type() == query.scalar_type(),
         "invalid dtype for bias - should match query's dtype");
@@ -826,6 +910,11 @@ mem_efficient_attention_backward_cutlass_origin(
           logsumexp.dim() == 3,
       "mem_efficient_attention_backward_cutlass_origin (cutlass3): logsumexp "
       "must be a 3D float CUDA tensor");
+  check_cutlass3_same_device(
+      logsumexp,
+      query,
+      "logsumexp",
+      "mem_efficient_attention_backward_cutlass_origin (cutlass3)");
   TORCH_CHECK(
       logsumexp.size(0) == num_batches && logsumexp.size(1) == nH &&
           logsumexp.size(2) >= max_seqlen_q && logsumexp.stride(2) == 1,
