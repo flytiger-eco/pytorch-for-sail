@@ -15,6 +15,8 @@ Covers the M1/M2 scope:
       including head dims that are padded up to the next instantiation),
       num_splits_key, bias_requires_grad (grad_bias), deterministic mode,
       CUDA graph capture seed/offset contract.
+  T6: multi-device guard (needs >=2 devices): every tensor handed to the
+      kernels must share query's device; cross-device inputs are rejected.
 
 The tests set SDPA_BACKEND_MEM_EFFI_CE / PPU_SDPA_BACKEND_MEM_EFFI_CE=1 so the
 PPU SDPA dispatch uses the cutlass3 origin entry points on 810E.
@@ -1884,6 +1886,145 @@ class TestMemEffCutlass3Features(unittest.TestCase):
         g0.replay()
         torch.cuda.synchronize()
         self.assertTrue(torch.equal(out0_first, out0))
+
+
+@unittest.skipUnless(
+    torch.cuda.device_count() >= 2, "needs at least 2 CUDA devices")
+class TestMemEffCutlass3DeviceMismatch(unittest.TestCase):
+    """Tensors on a device other than query's must fail fast with a clear error.
+
+    The kernels receive raw device pointers under CUDAGuard(query.device()), so
+    a cross-device tensor would otherwise be dereferenced on the wrong device.
+    The generated CUDA wrapper already rejects most tensor arguments before the
+    kernel ("Expected all tensors to be on the same device"), but it does not
+    cover seqlen_k (forward/backward) nor cu_seqlens_q/k in the backward, which
+    is why the kernel-side checks exist. Both messages are accepted here.
+    """
+
+    def _inputs(self, device, varlen=False):
+        h, d = 2, 64
+        dtype = torch.float16
+        torch.manual_seed(843)
+        if varlen:
+            lens_q, lens_k = [9, 17], [13, 19]
+            cu_q = torch.tensor([0] + list(itertools.accumulate(lens_q)),
+                                dtype=torch.int32, device=device)
+            cu_k = torch.tensor([0] + list(itertools.accumulate(lens_k)),
+                                dtype=torch.int32, device=device)
+            m, n = sum(lens_q), sum(lens_k)
+        else:
+            cu_q = cu_k = None
+            m, n = 17, 23
+        q = torch.randn(1, m, h, d, device=device, dtype=dtype)
+        k = torch.randn(1, n, h, d, device=device, dtype=dtype)
+        v = torch.randn(1, n, h, d, device=device, dtype=dtype)
+        bias = None
+        if not varlen:
+            bias = torch.randn(1, h, m, n, device=device, dtype=dtype)
+        return (q, k, v, bias, cu_q, cu_k, m, n, 1.0 / math.sqrt(d))
+
+    def _assert_rejected(self, names, fn, *args, **kwargs):
+        # names: acceptable spellings of the offending tensor in the message
+        # (the wrapper uses the schema argument name, the kernel check uses
+        # the user-facing name).
+        with self.assertRaisesRegex(RuntimeError, "same device") as ctx:
+            fn(*args, **kwargs)
+        msg = str(ctx.exception)
+        self.assertTrue(
+            any(name in msg for name in names),
+            f"error message should name one of {names}, got: {msg}")
+
+    def _check_forward_rejected(self, names, **tensors):
+        args = list(self._inputs(DEVICE, varlen=tensors.pop("varlen", False)))
+        for key, val in tensors.items():
+            args[{"k": 1, "v": 2, "bias": 3, "cu_q": 4, "cu_k": 5}[key]] = val
+        q, k, v, bias, cu_q, cu_k, m, n, scale = args
+        max_q, max_k = (m, n) if cu_q is not None else (None, None)
+        self._assert_rejected(
+            names, _run_forward, q, k, v, bias, cu_q, cu_k, max_q, max_k, 0,
+            scale)
+
+    def test_forward_tensors_on_other_device(self):
+        other = "cuda:1"
+        _, k, v, bias, *_ = self._inputs(DEVICE)
+        for names, kwargs in [
+            (("key",), dict(k=k.to(other))),
+            (("value",), dict(v=v.to(other))),
+            (("attn_bias", "bias"), dict(bias=bias.to(other))),
+        ]:
+            with self.subTest(tensor=names[0]):
+                self._check_forward_rejected(names, **kwargs)
+
+    def test_forward_varlen_tensors_on_other_device(self):
+        other = "cuda:1"
+        *_, cu_q, cu_k, m, n, scale = self._inputs(DEVICE, varlen=True)
+        for names, kwargs in [
+            (("cu_seqlens_q",), dict(cu_q=cu_q.to(other))),
+            (("cu_seqlens_k",), dict(cu_k=cu_k.to(other))),
+        ]:
+            with self.subTest(tensor=names[0]):
+                self._check_forward_rejected(names, varlen=True, **kwargs)
+        q, k, v, *_ = self._inputs(DEVICE, varlen=True)
+        sk = torch.tensor([13, 19], dtype=torch.int32, device=other)
+        self._assert_rejected(
+            ("seqlen_k",), _run_forward, q, k, v, None, cu_q, cu_k, m, n, 0,
+            scale, seqlen_k=sk)
+
+    def test_backward_tensors_on_other_device(self):
+        other = "cuda:1"
+        q, k, v, bias, _, _, m, n, scale = self._inputs(DEVICE)
+        out, lse, seed_t, offset_t, _, _ = _run_forward(
+            q, k, v, bias, None, None, None, None, 0, scale)
+        torch.cuda.synchronize()
+        grad_out = torch.randn_like(out)
+        cases = {
+            ("grad_out",): (grad_out.to(other), q, k, v, bias, out, lse),
+            ("key",): (grad_out, q, k.to(other), v, bias, out, lse),
+            ("value",): (grad_out, q, k, v.to(other), bias, out, lse),
+            ("out",): (grad_out, q, k, v, bias, out.to(other), lse),
+            ("attn_bias", "bias"): (
+                grad_out, q, k, v, bias.to(other), out, lse),
+            ("logsumexp",): (grad_out, q, k, v, bias, out, lse.to(other)),
+        }
+        for names, args in cases.items():
+            with self.subTest(tensor=names[0]):
+                self._assert_rejected(
+                    names, _run_backward, *args, seed_t, offset_t,
+                    None, None, m, n, 0, scale)
+
+    def test_backward_varlen_tensors_on_other_device(self):
+        other = "cuda:1"
+        q, k, v, _, cu_q, cu_k, m, n, scale = self._inputs(DEVICE, varlen=True)
+        out, lse, seed_t, offset_t, _, _ = _run_forward(
+            q, k, v, None, cu_q, cu_k, m, n, 0, scale)
+        torch.cuda.synchronize()
+        grad_out = torch.randn_like(out)
+        sk = torch.tensor([13, 19], dtype=torch.int32, device=DEVICE)
+        for names, args in (
+            (("cu_seqlens_q",), (cu_q.to(other), cu_k, sk)),
+            (("cu_seqlens_k",), (cu_q, cu_k.to(other), sk)),
+            (("seqlen_k",), (cu_q, cu_k, sk.to(other))),
+        ):
+            with self.subTest(tensor=names[0]):
+                self._assert_rejected(
+                    names, _run_backward, grad_out, q, k, v, None, out, lse,
+                    seed_t, offset_t, args[0], args[1], m, n, 0, scale,
+                    seqlen_k=args[2])
+
+    def test_same_device_still_accepted(self):
+        # Guard against an over-eager check: identical inputs on one device
+        # still run forward+backward.
+        q, k, v, bias, _, _, m, n, scale = self._inputs(DEVICE)
+        out, lse, seed_t, offset_t, _, _ = _run_forward(
+            q, k, v, bias, None, None, None, None, 0, scale)
+        torch.cuda.synchronize()
+        grad_out = torch.randn_like(out)
+        dq, dk, dv, _ = _run_backward(
+            grad_out, q, k, v, bias, out, lse, seed_t, offset_t,
+            None, None, m, n, 0, scale)
+        self.assertEqual(dq.device, q.device)
+        self.assertEqual(dk.device, q.device)
+        self.assertEqual(dv.device, q.device)
 
 
 if __name__ == "__main__":
