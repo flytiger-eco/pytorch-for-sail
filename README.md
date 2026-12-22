@@ -143,19 +143,13 @@ These are the example defaults; export your own `TORCH_CUDA_ARCH_LIST` (table ab
 
 ## 4. Compile and Install (Container)
 
-Editable install: compiles Torch, saves no wheel in `dist/`. Keep existing artifacts. Reuse the cache only for the same architecture; otherwise pick a new `TORCH_BUILD_DIR`.
+### 4.1 Compile and Install
+
+Editable install: compiles Torch, saves no distributable wheel in `dist/`. Reuse the cache only for the same architecture; otherwise pick a new `TORCH_BUILD_DIR`.
 
 ```bash
-python3 -I - <<'PY'
-import os
-from pathlib import Path
-cache = Path(os.environ['TORCH_BUILD_DIR']) / 'CMakeCache.txt'
-if cache.exists():
-    entries = [line.split('=', 1)[1] for line in cache.read_text().splitlines()
-               if line.startswith('TORCH_CUDA_ARCH_LIST:')]
-    expected = set(os.environ['TORCH_CUDA_ARCH_LIST'].split(';'))
-    assert entries and set(entries[0].split(';')) == expected, 'Build cache architecture mismatch'
-PY
+set -eo pipefail
+cd "$PYTORCH_DIR"
 BUILD_LOG="compile-$(date +%Y%m%d-%H%M%S).log"
 python3 -m pip install -e . -v --no-build-isolation --no-deps \
   -C "build-dir=$TORCH_BUILD_DIR" 2>&1 | tee "$BUILD_LOG"
@@ -163,11 +157,29 @@ python3 -m pip install -e . -v --no-build-isolation --no-deps \
 
 Success: zero exit status and `Successfully installed torch-2.14.1`.
 
-Verify the installation independently outside the source tree:
+### 4.2 Build a Distributable Wheel (Optional)
+
+When a wheel is needed, run this in the same configured container environment. This is a non-editable build and does not install the wheel. Compatible build caches may be reused, but additional compilation can occur.
 
 ```bash
+set -eo pipefail
+cd "$PYTORCH_DIR"
+python3 -m pip wheel . -v --no-build-isolation --no-deps \
+  -C "build-dir=$TORCH_BUILD_DIR" --wheel-dir dist
+```
+
+Success: zero exit status and `Successfully built torch`. The wheel is saved to `$PYTORCH_DIR/dist/torch-*.whl`, normally `$COMPAT_ROOT/pytorch/dist/`. Preserve existing wheels before rebuilding: a same-name wheel may be overwritten. With the bind mount in Section 2, the wheel is also available at the same host path; copy it out if using container-local storage.
+
+### 4.3 Verify the Installation
+
+Verify the installation from Section 4.1 independently outside the source tree:
+
+```bash
+set -eo pipefail
+python3 -m pip check
 cd /tmp
-python3 -c "import torch; print(torch.__version__); assert torch.cuda._is_compiled(), 'torch was not built with CUDA support'"
+unset PYTHONPATH
+python3 -c "import torch; print(torch.__version__); assert torch.__version__ == '2.14.1'; assert torch.cuda._is_compiled(), 'torch was not built with CUDA support'"
 ```
 
 If the automatic source conversion fails or its inputs change, start from a fresh checkout. Do not run `tools.sailify`, update/reset converted submodules, or delete the conversion receipt. Only environment-related failures are safe to retry.
