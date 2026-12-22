@@ -26,7 +26,9 @@ inductor_fallback_ops: dict[str, dict[str, list[str]]] = {
     "aten._cudnn_rnn.default": {},
     "aten._dyn_quant_matmul_4bit.default": {},
     "aten._dyn_quant_pack_4bit_weight.default": {},
-    "aten._efficient_attention_backward.default": {},
+    "aten._efficient_attention_backward.default": {
+        "v2": {"new_args": ["seqlen_k"], "since": "TORCH_VERSION_2_13_0"}
+    },
     "aten._efficient_attention_forward.default": {},
     "aten._efficientzerotensor.default": {},
     "aten._embedding_bag_dense_backward.default": {},
