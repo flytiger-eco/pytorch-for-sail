@@ -55,7 +55,7 @@ jobs:
     runs-on: k8s-runner-group-cpu-flytiger
     container:
       image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: 200
+    timeout-minutes: 300
 
     steps:
       - name: Checkout PyTorch
@@ -169,7 +169,7 @@ jobs:
           image: ${{ env.IMAGE }}
           namespace: ${{ env.NAMESPACE }}
           source_dir: ${{ env.SOURCE_DIR }}
-          timeout_minutes: 200
+          timeout_minutes: 300
           command: |
             PR_NUMBER="${{ github.event.pull_request.number }}" \
             WHEEL_DIR="${{ env.SOURCE_DIR }}/${{ env.WHEEL_DIR_REL }}" \
@@ -186,7 +186,7 @@ jobs:
     runs-on: k8s-runner-group-cpu-flytiger
     container:
       image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: 200
+    timeout-minutes: 300
 
     steps:
       - name: Checkout PyTorch
@@ -297,7 +297,7 @@ jobs:
           image: ${{ env.IMAGE }}
           namespace: ${{ env.NAMESPACE }}
           source_dir: ${{ env.SOURCE_DIR }}
-          timeout_minutes: 200
+          timeout_minutes: 300
           command: |
             PR_NUMBER="${{ github.event.pull_request.number }}" \
             WHEEL_DIR="${{ env.SOURCE_DIR }}/${{ env.WHEEL_DIR_REL }}" \
