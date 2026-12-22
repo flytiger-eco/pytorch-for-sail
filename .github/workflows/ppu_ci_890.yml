@@ -162,7 +162,8 @@ jobs:
       - name: Prepare PyTorch test sources
         shell: bash
         run: |
-          bash scripts/setup.sh
+          git clone --single-branch -b v2.14.1 \
+            https://github.com/t-head/pytorch-for-sail.git pytorch
 
       - name: "890P (1 PPU) CUDA smoke tests"
         uses: flytiger-eco/shared-workflows/cluster-task@main
@@ -295,7 +296,8 @@ jobs:
       - name: Prepare PyTorch test sources
         shell: bash
         run: |
-          bash scripts/setup.sh
+          git clone --single-branch -b v2.14.1 \
+            https://github.com/t-head/pytorch-for-sail.git pytorch
 
       - name: "890P (1 PPU) CUDA inductor performance tests"
         uses: flytiger-eco/shared-workflows/cluster-task@main
