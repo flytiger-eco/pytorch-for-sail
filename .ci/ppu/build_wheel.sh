@@ -12,7 +12,7 @@ git -C pytorch submodule update --init --recursive
 git -C pytorch submodule status --recursive
 
 export DEBIAN_FRONTEND=noninteractive PIP_BREAK_SYSTEM_PACKAGES=1
-export PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+export PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 apt-get update
 apt-get install -y --no-install-recommends \
   build-essential ca-certificates git ccache cmake ninja-build patch pkg-config \
@@ -56,4 +56,4 @@ export CMAKE_ARGS="${CMAKE_ARGS:+$CMAKE_ARGS }-DPYTHON_SIX_SOURCE_DIR=$SIX_SOURC
 
 cd "$PYTORCH_DIR"
 python3 -m pip wheel . -v --no-build-isolation --no-deps \
-  -C "build-dir=$TORCH_BUILD_DIR" --wheel-dir dist
+  -C "build-dir=$TORCH_BUILD_DIR" --wheel-dir "$COMPAT_ROOT/dist"
