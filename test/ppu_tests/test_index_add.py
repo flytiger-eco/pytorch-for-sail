@@ -30,6 +30,11 @@ from torch.testing._internal.common_utils import (
 _INDEX_ADD_OPT_ENABLED = os.getenv("PYTORCH_DISABLE_PPU_INDEX_ADD_OPT") != "1"
 
 
+def _ppu_opt_capability(cap):
+    # Keep in sync with the device gate in try_launch_index_add_opt.
+    return cap in ((8, 9), (9, 0))
+
+
 def _count_nonzero_chunked(tensor, chunk_size=1 << 20):
     # Keep bool/int64 reduction temporaries bounded without copying a large view.
     if not tensor.is_contiguous():
@@ -316,10 +321,10 @@ class TestPPUIndexAdd(TestCase):
     @parametrize("deterministic", [False, True])
     @parametrize("offset", [0, 1])
     def test_index_add_pair_nd_dispatch(self, device, dtype, deterministic, offset):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(
-            device
-        ) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(
+            torch.cuda.get_device_capability(device)
+        ):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         initial = torch.zeros((3, 7, 5), device=device, dtype=dtype)
         source = torch.full((3, 11, 5), 0.125, device=device, dtype=dtype)
         storage = torch.zeros(initial.numel() + 2, device=device, dtype=dtype)
@@ -353,10 +358,10 @@ class TestPPUIndexAdd(TestCase):
     @serialTest()
     @largeTensorTest("5GB")
     def test_index_add_pairs_nd_64bit_addressing(self, device, dtype):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(
-            device
-        ) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(
+            torch.cuda.get_device_capability(device)
+        ):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         size = (1 << 31) + 5
         output = torch.zeros((1, size, 1), device=device, dtype=dtype)
         source = torch.full((1, 7, 1), 0.125, device=device, dtype=dtype)
@@ -613,10 +618,10 @@ class TestPPUIndexAdd(TestCase):
     def test_index_add_pairs_layout_dispatch(
         self, device, dtype, index_dtype, layouts, dim, alpha, offset, deterministic
     ):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(
-            device
-        ) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(
+            torch.cuda.get_device_capability(device)
+        ):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         output_shape, source_shape = [3, 7, 6], [3, 7, 6]
         output_shape[dim], source_shape[dim] = 7, 11
         initial = torch.zeros(output_shape, dtype=dtype)
@@ -680,10 +685,10 @@ class TestPPUIndexAdd(TestCase):
     def test_index_add_pairs_layout_64bit(
         self, device, dtype, index_dtype, large_tensor
     ):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(
-            device
-        ) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(
+            torch.cuda.get_device_capability(device)
+        ):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         span = (1 << 31) + 1
         storage = torch.full((span + 8,), -0.0, device=device, dtype=dtype)
         source = torch.full((2, 5, 1), 0.125, device=device, dtype=dtype)
@@ -734,10 +739,10 @@ class TestPPUIndexAdd(TestCase):
     def test_index_add_pair_rank_boundary_fallback(
         self, device, dtype, index_dtype, layout
     ):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(
-            device
-        ) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(
+            torch.cuda.get_device_capability(device)
+        ):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         shape = (1,) * 12 + (7,) + (1,) * 12
         source_shape = (1,) * 12 + (11,) + (1,) * 12
         values = torch.full(source_shape, 0.125, dtype=dtype)
@@ -774,10 +779,10 @@ class TestPPUIndexAdd(TestCase):
     @parametrize("disable", [None, "0", "1"])
     @parametrize("other_disable", [None, "1"])
     def test_index_add_pair_disable_env(self, device, dtype, disable, other_disable):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(
-            device
-        ) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(
+            torch.cuda.get_device_capability(device)
+        ):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         env = os.environ.copy()
         for name in (
             "PYTORCH_DISABLE_PPU_INDEX_ADD_OPT",
@@ -902,10 +907,10 @@ class TestPPUIndexAdd(TestCase):
     def test_index_add_pair_fastpath_alpha_rounding(
         self, device, dtype, index_dtype, alpha
     ):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(
-            device
-        ) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(
+            torch.cuda.get_device_capability(device)
+        ):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         # One contribution per destination makes the oracle independent of atomic ordering.
         values = ((torch.arange(88).reshape(11, 8) % 127 - 63).float() / 13).to(dtype)
         values[0, :4] = torch.tensor(
@@ -944,10 +949,10 @@ class TestPPUIndexAdd(TestCase):
     @dtypes(torch.float16, torch.bfloat16)
     @parametrize("value", [1, 2])
     def test_index_add_pair_symbolic_alpha(self, device, dtype, value):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(
-            device
-        ) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(
+            torch.cuda.get_device_capability(device)
+        ):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         from torch._dynamo.source import ConstantSource
         from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
@@ -976,10 +981,10 @@ class TestPPUIndexAdd(TestCase):
     def test_index_select_pair_fastpath_backward(
         self, device, dtype, index_dtype, dim, deterministic
     ):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(
-            device
-        ) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(
+            torch.cuda.get_device_capability(device)
+        ):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         leaf = torch.zeros((7, 8), device=device, dtype=dtype, requires_grad=True)
         grad = torch.full((11, 8), 0.125, device=device, dtype=dtype)
         index = torch.arange(11, device=device, dtype=index_dtype) * 3 % 7
@@ -1056,7 +1061,7 @@ class TestPPUIndexAdd(TestCase):
         kernels = self._profile_index_add_pair(output, index, source)
         eligible = bool(
             getattr(torch.version, "ppu", None)
-        ) and torch.cuda.get_device_capability(device) == (8, 9)
+        ) and _ppu_opt_capability(torch.cuda.get_device_capability(device))
         hit = (
             eligible
             and _INDEX_ADD_OPT_ENABLED
@@ -1074,10 +1079,10 @@ class TestPPUIndexAdd(TestCase):
     def test_index_add_pair_fastpath_64bit(
         self, device, dtype, index_dtype, large_tensor
     ):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(
-            device
-        ) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(
+            torch.cuda.get_device_capability(device)
+        ):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         if large_tensor == "output":
             rows = (1 << 28) + 1
             output = torch.zeros((rows, 8), device=device, dtype=dtype)
@@ -1113,10 +1118,10 @@ class TestPPUIndexAdd(TestCase):
     @serialTest()
     @largeTensorTest("20GB")
     def test_index_add_pair_index_stride_64bit(self, device, dtype, index_dtype):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(
-            device
-        ) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(
+            torch.cuda.get_device_capability(device)
+        ):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         span = (1 << 31) + 1
         storage = torch.empty(span + 1, device=device, dtype=index_dtype)
         index = storage.as_strided((2,), (span,))
@@ -1161,10 +1166,10 @@ class TestPPUIndexAdd(TestCase):
     @dtypes(torch.float16, torch.bfloat16)
     @parametrize("index_layout", ["dense", "strided", "broadcast"])
     def test_index_add_pair_special_values(self, device, dtype, index_layout):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(
-            device
-        ) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(
+            torch.cuda.get_device_capability(device)
+        ):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         source, ids, initial, expected = self._make_index_add_special_case(
             dtype, index_layout
         )
@@ -1201,10 +1206,10 @@ class TestPPUIndexAdd(TestCase):
         ],
     )
     def test_index_add_pair_boundary_contract(self, device, dtype, case):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(
-            device
-        ) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(
+            torch.cuda.get_device_capability(device)
+        ):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         output = torch.zeros((2, 8), device=device, dtype=dtype)
         source = torch.full_like(output, 0.125)
         index = torch.arange(2, device=device)
@@ -1259,10 +1264,10 @@ class TestPPUIndexAdd(TestCase):
     def test_index_add_pair_rank25_api_contract(
         self, device, dtype, index_dtype, offsets, api
     ):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(
-            device
-        ) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(
+            torch.cuda.get_device_capability(device)
+        ):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         shape = (2,) + (1,) * 23 + (8,)
         output_offset, source_offset = offsets
         output_storage = torch.zeros(18, device=device, dtype=dtype)
@@ -1299,10 +1304,10 @@ class TestPPUIndexAdd(TestCase):
     @parametrize("first", ["index_add", "scatter_add"])
     @parametrize("scenario", ["late_import", "miss_cache", "alternating", "invalid"])
     def test_paired_atomic_env_initialization(self, device, dtype, first, scenario):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(
-            device
-        ) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(
+            torch.cuda.get_device_capability(device)
+        ):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         env = os.environ.copy()
         for op in ("INDEX_ADD", "SCATTER_ADD"):
             env.pop(f"PYTORCH_DISABLE_PPU_{op}_OPT", None)
@@ -1399,10 +1404,10 @@ class TestPPUIndexAdd(TestCase):
     @dtypes(torch.float16)
     @parametrize("bad", [-1, 2])
     def test_index_add_pair_invalid_index_subprocess(self, device, dtype, bad):
-        if not getattr(torch.version, "ppu", None) or torch.cuda.get_device_capability(
-            device
-        ) != (8, 9):
-            self.skipTest("PPU paired atomics require an SM89 device")
+        if not getattr(torch.version, "ppu", None) or not _ppu_opt_capability(
+            torch.cuda.get_device_capability(device)
+        ):
+            self.skipTest("PPU paired atomics require an SM89 or SM90 device")
         script = textwrap.dedent(r"""
             import sys
             import torch

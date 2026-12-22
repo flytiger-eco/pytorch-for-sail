@@ -22,6 +22,11 @@ DISABLE_OPT = "PYTORCH_DISABLE_PPU_CHUNK_CAT_OPT"
 INPUT_DTYPES = [torch.bfloat16, torch.float16, torch.float32]
 
 
+def _ppu_opt_capability(cap):
+    # Keep in sync with the device gate in try_launch_chunk_cat_opt.
+    return cap in ((8, 9), (9, 0))
+
+
 def chunk_cat_reference(tensors, dim, num_chunks, dtype):
     dim = dim % tensors[0].ndim
     pieces = []
@@ -151,7 +156,16 @@ class TestChunkCat(TestCase):
         ].view(expected.shape)
         result = torch.ops.aten._chunk_cat.out([tensor], 0, chunks, out=out)
         self.assertIs(result, out)
-        self.assertEqual(out.view(torch.int32), expected.to(device))
+        # PPU bf16->fp32 conversion canonicalizes NaN payloads to 0x7FFFFFFF,
+        # so only finite values are bit-exact; NaN presence must still match.
+        expected = expected.to(device)
+        finite = ~torch.isnan(expected.view(torch.float32))
+        self.assertEqual(
+            out.view(torch.int32)[finite], expected.view(torch.int32)[finite]
+        )
+        self.assertEqual(
+            torch.isnan(out), torch.isnan(expected.view(torch.float32))
+        )
         self.assertEqual(
             output_storage[:output_offset],
             torch.full_like(output_storage[:output_offset], -42),
@@ -303,8 +317,8 @@ class TestChunkCat(TestCase):
         if not getattr(torch.version, "ppu", None):
             self.skipTest("requires a USE_PPU build")
         prop = torch.cuda.get_device_properties(device)
-        if (prop.major, prop.minor) != (8, 9):
-            self.skipTest("requires PPU 890")
+        if not _ppu_opt_capability((prop.major, prop.minor)):
+            self.skipTest("requires PPU 890 or 900")
         if (
             torch.profiler.ProfilerActivity.CUDA
             not in torch.profiler.supported_activities()
