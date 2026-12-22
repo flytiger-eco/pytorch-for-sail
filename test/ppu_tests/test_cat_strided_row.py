@@ -59,12 +59,17 @@ class TestCatStridedRow(TestCase):
             a = strided_view([1024, 96], [192, 1], device, dtype)
             b = strided_view([1024, 33], [0, 1], device, dtype)
             self.check_cat([a, b], -1)
-            # Misaligned base pointer.
-            big = torch.randn(1024, 130, device=device, dtype=dtype)
-            self.check_cat([big.narrow(1, 1, 128), b], -1)
-            # Misaligned row stride.
+            # Width-aligned inputs; only the base pointer is misaligned. A
+            # missed base check would route to the vector kernel and fail on
+            # a misaligned 16B access (odd widths alone cannot catch this).
+            flat = torch.randn(1024 * 128 + 8, device=device, dtype=dtype)
+            base_misaligned = flat[1:].as_strided([1024, 128], [128, 1])
+            aligned = strided_view([1024, 128], [256, 1], device, dtype)
+            self.check_cat([base_misaligned, aligned], -1)
+            # Width-aligned inputs with aligned bases; only the row stride is
+            # misaligned.
             c = strided_view([1024, 128], [130, 1], device, dtype)
-            self.check_cat([c, b], -1)
+            self.check_cat([c, aligned], -1)
 
     @onlyCUDA
     def test_extra_dtypes(self, device):
@@ -127,6 +132,9 @@ class TestCatStridedRow(TestCase):
     def test_graph_capture_fallback(self, device):
         if not getattr(torch.version, "ppu", None):
             self.skipTest("requires a USE_PPU build")
+        prop = torch.cuda.get_device_properties(device)
+        if (prop.major, prop.minor) not in ((8, 9), (9, 0)):
+            self.skipTest("requires PPU 890/900")
         if (
             torch.profiler.ProfilerActivity.CUDA
             not in torch.profiler.supported_activities()
@@ -136,9 +144,18 @@ class TestCatStridedRow(TestCase):
         a = strided_view([1024, 128], [256, 1], device, dtype)
         b = strided_view([1024, 64], [0, 1], device, dtype)
         expected = torch.cat([a.cpu(), b.cpu()], dim=-1).to(device)
-        # Warm up allocations outside capture; this call may use the fast path.
+        # Warm up allocations outside capture, and prove the same inputs hit
+        # the fast path in eager mode; otherwise the capture assertion below
+        # would pass vacuously on inputs that never qualify.
         torch.cat([a, b], dim=-1)
         torch.cuda.synchronize()
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CUDA]
+        ) as prof:
+            torch.cat([a, b], dim=-1)
+            torch.cuda.synchronize()
+        eager_names = [e.name for e in prof.events()]
+        self.assertTrue(any("ppu_cat_row_" in n for n in eager_names), eager_names)
         graph = torch.cuda.CUDAGraph()
         # Correct replay alone cannot prove the capture guard: without it the
         # graph would still replay correctly while leaking pinned metadata.
@@ -155,6 +172,44 @@ class TestCatStridedRow(TestCase):
         self.assertFalse(any("ppu_cat_row_" in n for n in names), names)
         self.assertTrue(any("CatArrayBatchedCopy" in n for n in names), names)
         self.assertEqual(result, expected, atol=0, rtol=0)
+
+    @onlyCUDA
+    def test_pinned_oom_fallback(self, device):
+        if not getattr(torch.version, "ppu", None):
+            self.skipTest("requires a USE_PPU build")
+        prop = torch.cuda.get_device_properties(device)
+        if (prop.major, prop.minor) not in ((8, 9), (9, 0)):
+            self.skipTest("requires PPU 890/900")
+        # The pinned allocator reports cudaHostAlloc failures as
+        # AcceleratorError (via C10_CUDA_CHECK), not OutOfMemoryError; the
+        # fast path must still fall back to the native cat.
+        script = r'''
+import resource
+resource.setrlimit(resource.RLIMIT_MEMLOCK, (65536, 65536))
+import torch
+def strided(shape, strides, dtype):
+    n = 1 + sum((s - 1) * st for s, st in zip(shape, strides))
+    return torch.arange(n, device="cuda", dtype=torch.float32).remainder(251).to(dtype).as_strided(shape, strides)
+a = strided([1024, 128], [256, 1], torch.bfloat16)
+b = strided([1024, 64], [0, 1], torch.bfloat16)
+expected = torch.cat([a.cpu(), b.cpu()], dim=-1)
+out = torch.cat([a, b], dim=-1)
+assert torch.equal(out.cpu(), expected), "mismatch under pinned-memory exhaustion"
+print("PINNED_OOM_FALLBACK_PASS")
+'''
+        env = os.environ.copy()
+        env.pop(DISABLE_OPT, None)  # opt ON: the fallback must absorb the failure
+        index = torch.device(device).index
+        if index is None:
+            index = torch.cuda.current_device()
+        visible = env.get("CUDA_VISIBLE_DEVICES")
+        env["CUDA_VISIBLE_DEVICES"] = visible.split(",")[index] if visible else str(index)
+        result = subprocess.run(
+            [sys.executable, "-c", script], env=env, capture_output=True,
+            text=True, timeout=180,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
+        self.assertIn("PINNED_OOM_FALLBACK_PASS", result.stdout)
 
     @onlyCUDA
     @parametrize("disabled", [False, True])
@@ -199,6 +254,20 @@ for dtype in (torch.bfloat16, torch.float16, torch.float32):
     wide = strided([1024, 4096], [8192, 1], dtype)
     narrow = strided([1024, 8], [0, 1], dtype)
     run([wide] + [narrow] * 7, -1, False)           # skewed widths
+    wide512 = strided([1024, 512], [1024, 1], dtype)
+    run([wide512] + [narrow] * 31, -1, False)       # one wide + many narrow (ratio at old limit)
+    flat = torch.arange(1024 * 128 + 8, device="cuda", dtype=torch.float32).to(dtype)
+    aligned = strided([1024, 128], [256, 1], dtype)
+    run([flat[1:].as_strided([1024, 128], [128, 1]), aligned], -1, expected)  # misaligned base only
+    run([strided([1024, 128], [130, 1], dtype), aligned], -1, expected)       # misaligned stride only
+# dtype parity with the native fallback: Shape.cu's non-contiguous dispatch
+# omits Float8_e8m0fnu, so strided cat of it must raise with the opt ON too.
+try:
+    torch.cat([strided([64, 128], [256, 1], torch.float8_e8m0fnu),
+               strided([64, 64], [0, 1], torch.float8_e8m0fnu)], dim=-1)
+    raise SystemExit("e8m0fnu strided cat unexpectedly succeeded")
+except RuntimeError:
+    pass
 storage = torch.arange(16384, dtype=torch.float32, device="cuda").to(torch.bfloat16)
 run([storage.as_strided([64, 64], [129, 1]), storage[8192:12288].view(64, 64)], -1, expected)  # inputs share storage (read-only, ok)
 big = torch.arange(64 * 448, dtype=torch.float32, device="cuda").to(torch.bfloat16)

@@ -167,6 +167,12 @@ bool try_launch_cat_opt(
   }
   // Pure byte copy: any dtype works as long as all inputs match the output.
   const auto dtype = out.scalar_type();
+  // Keep dtype support identical to the native fallback: Shape.cu's
+  // non-contiguous cat dispatch omits Float8_e8m0fnu, so admitting it here
+  // would make the optimized path succeed where the native path raises.
+  if (dtype == at::kFloat8_e8m0fnu) {
+    return false;
+  }
   const int64_t elem_size = out.element_size();
   const int64_t n_leading = nDims - 1;
   int64_t rows = 1;
@@ -194,7 +200,7 @@ bool try_launch_cat_opt(
   int64_t col_offset = 0;
   int64_t max_chunks = 0;
   int64_t max_chunks_per_row = 0;
-  int64_t min_chunks_per_row = std::numeric_limits<int64_t>::max();
+  int64_t sum_chunks_per_row = 0;
   int64_t n_nonempty = 0;
   for (const auto& ref : tensors) {
     const auto& tensor = ref.get();
@@ -243,15 +249,18 @@ bool try_launch_cat_opt(
     const int64_t chunks_per_row = (width_bytes + kVecBytes - 1) / kVecBytes;
     max_chunks = std::max(max_chunks, rows * chunks_per_row);
     max_chunks_per_row = std::max(max_chunks_per_row, chunks_per_row);
-    min_chunks_per_row = std::min(min_chunks_per_row, chunks_per_row);
+    sum_chunks_per_row += chunks_per_row;
     ++n_nonempty;
   }
   if (col_offset != out_width_bytes || max_chunks == 0) {
     return false;
   }
-  // grid.x is sized by the widest input; highly skewed widths would launch
-  // mostly-idle blocks for the narrow ones. Keep the native fallback there.
-  if (max_chunks_per_row > 64 * min_chunks_per_row) {
+  // grid.x is sized by the widest input, so narrow inputs launch mostly-idle
+  // blocks. Gate on the useful fraction of scheduled slots: a max/min width
+  // ratio alone misses "one wide + many narrow" lists (ratio exactly at the
+  // limit while ~95% of blocks do no copy). Keep the native fallback below a
+  // quarter utilization.
+  if (sum_chunks_per_row * 4 < n_nonempty * max_chunks_per_row) {
     return false;
   }
   const int64_t num_blocks = (max_chunks + kThreads - 1) / kThreads;
@@ -265,9 +274,20 @@ bool try_launch_cat_opt(
   // extra allocation.
   Tensor packed;
   try {
-    auto packed_cpu = at::empty(
-        {static_cast<int64_t>(metadata.size())},
-        at::TensorOptions().dtype(at::kLong).pinned_memory(true));
+    at::Tensor packed_cpu;
+    try {
+      packed_cpu = at::empty(
+          {static_cast<int64_t>(metadata.size())},
+          at::TensorOptions().dtype(at::kLong).pinned_memory(true));
+    } catch (const c10::AcceleratorError& e) {
+      // The pinned allocator reports cudaHostAlloc failures through
+      // C10_CUDA_CHECK (AcceleratorError), not OutOfMemoryError. Fall back
+      // only on allocation failure; other CUDA errors must propagate.
+      if (e.get_error_code() != cudaErrorMemoryAllocation) {
+        throw;
+      }
+      return false;
+    }
     std::memcpy(packed_cpu.mutable_data_ptr<int64_t>(), metadata.data(),
                 metadata.size() * sizeof(int64_t));
     packed = packed_cpu.to(out.device(), /*non_blocking=*/true);

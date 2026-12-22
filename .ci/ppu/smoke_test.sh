@@ -224,6 +224,7 @@ python test/run_test.py \
         inductor/test_flex_flash \
         inductor/test_nv_universal_gemm \
         inductor/test_max_autotune \
+        ppu_tests/test_cat_strided_row \
     -k "$K_SKIP_CASES" \
     --verbose
 
