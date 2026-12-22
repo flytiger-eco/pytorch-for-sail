@@ -125,6 +125,46 @@ __global__ void ppu_cat_row_generic_kernel(
   }
 }
 
+// Whitelist mirroring the native fallback's dtype support: Shape.cu's
+// non-contiguous cat dispatch covers AT_ALL_TYPES_AND_COMPLEX plus
+// kComplexHalf/kHalf/kBool/kBFloat16, the four float8 variants (NOT
+// Float8_e8m0fnu), AT_BAREBONES_UNSIGNED_TYPES (UInt16/32/64 only) and
+// kFloat4_e2m1fn_x2, with bits types handled by AT_DISPATCH_BIT_TYPES.
+// A whitelist (not a blacklist) keeps shell dtypes absent from that
+// dispatch (e.g. UInt1..UInt7, Float8_e8m0fnu) raising here exactly as
+// they do with the opt disabled.
+bool cat_dtype_supported_by_native(at::ScalarType t) {
+  if (c10::isBitsType(t)) {
+    return true;
+  }
+  switch (t) {
+    case at::kByte:
+    case at::kChar:
+    case at::kShort:
+    case at::kInt:
+    case at::kLong:
+    case at::kHalf:
+    case at::kFloat:
+    case at::kDouble:
+    case at::kBool:
+    case at::kBFloat16:
+    case at::kComplexHalf:
+    case at::kComplexFloat:
+    case at::kComplexDouble:
+    case at::kFloat8_e4m3fn:
+    case at::kFloat8_e4m3fnuz:
+    case at::kFloat8_e5m2:
+    case at::kFloat8_e5m2fnuz:
+    case at::kUInt16:
+    case at::kUInt32:
+    case at::kUInt64:
+    case at::kFloat4_e2m1fn_x2:
+      return true;
+    default:
+      return false;
+  }
+}
+
 bool try_launch_cat_opt(
     const MaterializedITensorListRef& tensors,
     int64_t dim,
@@ -165,12 +205,10 @@ bool try_launch_cat_opt(
   if (at::cuda::currentStreamCaptureStatus() != at::cuda::CaptureStatus::None) {
     return false;
   }
-  // Pure byte copy: any dtype works as long as all inputs match the output.
+  // Pure byte copy, but dtype support must stay identical to the native
+  // fallback so toggling the opt never changes which cats succeed.
   const auto dtype = out.scalar_type();
-  // Keep dtype support identical to the native fallback: Shape.cu's
-  // non-contiguous cat dispatch omits Float8_e8m0fnu, so admitting it here
-  // would make the optimized path succeed where the native path raises.
-  if (dtype == at::kFloat8_e8m0fnu) {
+  if (!cat_dtype_supported_by_native(dtype)) {
     return false;
   }
   const int64_t elem_size = out.element_size();

@@ -8,6 +8,8 @@
 
 #include <cuda_runtime_api.h>
 #include <future>
+#include <memory>
+#include <new>
 
 namespace at::cuda {
 namespace {
@@ -199,7 +201,14 @@ struct CUDACachingHostAllocatorImpl
     // cudaHostRegister with GPU mapping flags to lock the pages, so we
     // can minimize the cost for the cuda global lock.
     // NOLINTNEXTLINE(cppcoreguidelines-no-malloc)
-    *ptr = std::malloc(roundSize);
+    void* buffer = std::malloc(roundSize);
+    if (buffer == nullptr) {
+      throw std::bad_alloc();
+    }
+    // Own the buffer until registration succeeds: page mapping or
+    // cudaHostRegister may throw (e.g. cudaErrorMemoryAllocation), and the
+    // raw malloc would otherwise leak on every failed attempt.
+    std::unique_ptr<void, decltype(&std::free)> buffer_guard(buffer, &std::free);
 
     // Parallelize the mapping/registering of pages to reduce wall time
     size_t pageSize = (1 << 12); // 4kB pages
@@ -218,13 +227,13 @@ struct CUDACachingHostAllocatorImpl
         futures.push_back(promises[i].get_future());
         auto task = [this,
                      i,
-                     ptr,
+                     buffer,
                      roundSize,
                      numMapThreads,
                      pageSize,
                      &promises]() mutable {
           mapPagesForRegister(
-              *ptr,
+              buffer,
               roundSize,
               i, // thread task-id
               numMapThreads,
@@ -239,16 +248,18 @@ struct CUDACachingHostAllocatorImpl
       }
     } else {
       // Map pages in the same thread
-      mapPagesForRegister(*ptr, roundSize, 0, 1, pageSize);
+      mapPagesForRegister(buffer, roundSize, 0, 1, pageSize);
     }
 
     // Register the mapped pages using cudaHostRegister
     if (current_stream_is_capturing_fast_path()) {
       at::cuda::CUDAStreamCaptureModeGuard g{cudaStreamCaptureModeRelaxed};
-      AT_CUDA_CHECK(cudaHostRegister(*ptr, roundSize, cudaHostRegisterDefault));
+      AT_CUDA_CHECK(cudaHostRegister(buffer, roundSize, cudaHostRegisterDefault));
     } else {
-      AT_CUDA_CHECK(cudaHostRegister(*ptr, roundSize, cudaHostRegisterDefault));
+      AT_CUDA_CHECK(cudaHostRegister(buffer, roundSize, cudaHostRegisterDefault));
     }
+    *ptr = buffer;
+    buffer_guard.release();
   }
 
   CUDAStream get_current_stream() const override {

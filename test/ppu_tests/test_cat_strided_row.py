@@ -5,8 +5,10 @@ streams, CUDA graph capture fallback, and separate-process ON/OFF routing of
 the cached PYTORCH_DISABLE_PPU_CAT_OPT kill switch.
 """
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 
 import torch
 from torch.testing._internal.common_device_type import (
@@ -132,6 +134,8 @@ class TestCatStridedRow(TestCase):
     def test_graph_capture_fallback(self, device):
         if not getattr(torch.version, "ppu", None):
             self.skipTest("requires a USE_PPU build")
+        if os.environ.get(DISABLE_OPT, "0") == "1":
+            self.skipTest("fast path disabled via " + DISABLE_OPT)
         prop = torch.cuda.get_device_properties(device)
         if (prop.major, prop.minor) not in ((8, 9), (9, 0)):
             self.skipTest("requires PPU 890/900")
@@ -155,7 +159,9 @@ class TestCatStridedRow(TestCase):
             torch.cat([a, b], dim=-1)
             torch.cuda.synchronize()
         eager_names = [e.name for e in prof.events()]
-        self.assertTrue(any("ppu_cat_row_" in n for n in eager_names), eager_names)
+        self.assertTrue(
+            any("ppu_cat_row_vector" in n for n in eager_names), eager_names
+        )
         graph = torch.cuda.CUDAGraph()
         # Correct replay alone cannot prove the capture guard: without it the
         # graph would still replay correctly while leaking pinned metadata.
@@ -174,42 +180,109 @@ class TestCatStridedRow(TestCase):
         self.assertEqual(result, expected, atol=0, rtol=0)
 
     @onlyCUDA
-    def test_pinned_oom_fallback(self, device):
+    @parametrize("host_register", [False, True])
+    def test_pinned_oom_fallback(self, device, host_register):
         if not getattr(torch.version, "ppu", None):
             self.skipTest("requires a USE_PPU build")
         prop = torch.cuda.get_device_properties(device)
         if (prop.major, prop.minor) not in ((8, 9), (9, 0)):
             self.skipTest("requires PPU 890/900")
-        # The pinned allocator reports cudaHostAlloc failures as
-        # AcceleratorError (via C10_CUDA_CHECK), not OutOfMemoryError; the
-        # fast path must still fall back to the native cat.
-        script = r'''
-import resource
-resource.setrlimit(resource.RLIMIT_MEMLOCK, (65536, 65536))
+        if (
+            torch.profiler.ProfilerActivity.CUDA
+            not in torch.profiler.supported_activities()
+        ):
+            self.skipTest("requires CUDA kernel tracing")
+        cc = os.environ.get("CC", "cc")
+        if shutil.which(cc) is None:
+            self.skipTest("requires a C compiler for the fault-injection shim")
+        # RLIMIT_MEMLOCK does not constrain the PPU driver's pinned
+        # allocations, so inject cudaErrorMemoryAllocation straight into
+        # cudaHostAlloc / cudaHostRegister through an LD_PRELOAD shim.
+        shim_src = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "fail_pinned_alloc.c"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            shim = os.path.join(tmp, "fail_pinned_alloc.so")
+            build = subprocess.run(
+                [cc, "-shared", "-fPIC", "-o", shim, shim_src, "-ldl"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(build.returncode, 0, msg=build.stderr)
+            script = r'''
 import torch
+# Prove the injection is effective before trusting the fallback: a fresh
+# small pinned allocation must fail, otherwise this test passes vacuously.
+try:
+    torch.empty(16, dtype=torch.long, pin_memory=True)
+    raise SystemExit("fault injection ineffective: pinned alloc succeeded")
+except RuntimeError:
+    pass
 def strided(shape, strides, dtype):
     n = 1 + sum((s - 1) * st for s, st in zip(shape, strides))
     return torch.arange(n, device="cuda", dtype=torch.float32).remainder(251).to(dtype).as_strided(shape, strides)
 a = strided([1024, 128], [256, 1], torch.bfloat16)
 b = strided([1024, 64], [0, 1], torch.bfloat16)
 expected = torch.cat([a.cpu(), b.cpu()], dim=-1)
-out = torch.cat([a, b], dim=-1)
-assert torch.equal(out.cpu(), expected), "mismatch under pinned-memory exhaustion"
+torch.cat([a, b], dim=-1)
+torch.cuda.synchronize()
+# Assert the fallback routing, not just the result: the native kernel must
+# run and the row kernel must be absent.
+with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as p:
+    out = torch.cat([a, b], dim=-1)
+    torch.cuda.synchronize()
+names = [e.name for e in p.events()]
+assert not any("ppu_cat_row_" in n for n in names), names
+assert any("CatArrayBatchedCopy" in n for n in names), names
+assert torch.equal(out.cpu(), expected), "mismatch under pinned-memory failure"
+# Repeated failures must not leak host memory: in cudaHostRegister mode the
+# allocator mallocs before registering and must free the buffer on failure.
+def rss_kb():
+    with open("/proc/self/status") as f:
+        for line in f:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+    raise SystemExit("VmRSS not found")
+ts = [strided([256, 128], [256, 1], torch.bfloat16)]
+ts += [strided([256, 128], [0, 1], torch.bfloat16) for _ in range(31)]
+for _ in range(20):
+    torch.cat(ts, dim=-1)
+torch.cuda.synchronize()
+# First window absorbs one-time allocator arena growth; measure the second
+# window so steady-state RSS reflects only per-call leaks.
+for _ in range(1000):
+    torch.cat(ts, dim=-1)
+torch.cuda.synchronize()
+before = rss_kb()
+for _ in range(1000):
+    torch.cat(ts, dim=-1)
+torch.cuda.synchronize()
+growth = rss_kb() - before
+# 32 inputs -> ~2.9KB metadata (4KB rounded); an unfreed buffer per call
+# would grow RSS by ~4MB over 1000 calls.
+assert growth < 1024, f"host memory leaked on repeated pinned failures: {growth} KB"
 print("PINNED_OOM_FALLBACK_PASS")
 '''
-        env = os.environ.copy()
-        env.pop(DISABLE_OPT, None)  # opt ON: the fallback must absorb the failure
-        index = torch.device(device).index
-        if index is None:
-            index = torch.cuda.current_device()
-        visible = env.get("CUDA_VISIBLE_DEVICES")
-        env["CUDA_VISIBLE_DEVICES"] = visible.split(",")[index] if visible else str(index)
-        result = subprocess.run(
-            [sys.executable, "-c", script], env=env, capture_output=True,
-            text=True, timeout=180,
-        )
-        self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
-        self.assertIn("PINNED_OOM_FALLBACK_PASS", result.stdout)
+            env = os.environ.copy()
+            env.pop(DISABLE_OPT, None)  # opt ON: the fallback must absorb the failure
+            env["PPU_FAIL_PINNED_ALLOC"] = "1"
+            preload = env.get("LD_PRELOAD")
+            env["LD_PRELOAD"] = shim + (":" + preload if preload else "")
+            if host_register:
+                conf = env.get("PYTORCH_CUDA_ALLOC_CONF", "")
+                env["PYTORCH_CUDA_ALLOC_CONF"] = (
+                    "pinned_use_cuda_host_register:True" + ("," + conf if conf else "")
+                )
+            index = torch.device(device).index
+            if index is None:
+                index = torch.cuda.current_device()
+            visible = env.get("CUDA_VISIBLE_DEVICES")
+            env["CUDA_VISIBLE_DEVICES"] = visible.split(",")[index] if visible else str(index)
+            result = subprocess.run(
+                [sys.executable, "-c", script], env=env, capture_output=True,
+                text=True, timeout=300,
+            )
+            self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
+            self.assertIn("PINNED_OOM_FALLBACK_PASS", result.stdout)
 
     @onlyCUDA
     @parametrize("disabled", [False, True])
@@ -226,7 +299,7 @@ print("PINNED_OOM_FALLBACK_PASS")
             self.skipTest("requires CUDA kernel tracing")
         script = r'''
 import torch
-def run(inputs, dim, expected_fast, out=None):
+def run(inputs, dim, expected_fast, out=None, kernel=None):
     for _ in range(3):
         torch.cat(inputs, dim=dim, out=out)
     torch.cuda.synchronize()
@@ -238,6 +311,10 @@ def run(inputs, dim, expected_fast, out=None):
     assert hit == expected_fast, (hit, expected_fast, names)
     if expected_fast:
         assert not any("CatArrayBatchedCopy" in n for n in names), names
+        if kernel is not None:
+            # Distinguish the vector and generic row kernels: a prefix-only
+            # check cannot tell a missed alignment gate from a correct one.
+            assert any("ppu_cat_row_" + kernel in n for n in names), names
 expected = EXPECTED_FAST
 def strided(shape, strides, dtype):
     n = 1 + sum((s - 1) * st for s, st in zip(shape, strides))
@@ -245,9 +322,9 @@ def strided(shape, strides, dtype):
 for dtype in (torch.bfloat16, torch.float16, torch.float32):
     a = strided([1024, 128], [256, 1], dtype)
     b = strided([1024, 64], [0, 1], dtype)
-    run([a, b], -1, expected)                       # strided + broadcast
-    run([a, strided([1024, 33], [0, 1], dtype)], -1, expected)  # generic kernel
-    run([a, b.contiguous()], -1, expected)          # mixed contiguous/strided
+    run([a, b], -1, expected, kernel="vector")      # strided + broadcast
+    run([a, strided([1024, 33], [0, 1], dtype)], -1, expected, kernel="generic")
+    run([a, b.contiguous()], -1, expected, kernel="vector")  # mixed contig/strided
     run([a.contiguous(), b.contiguous()], -1, False)  # all contiguous -> native
     run([a, strided([512, 128], [256, 1], dtype)], 0, False)  # non-last dim
     run([a], -1, False)                             # single input
@@ -258,18 +335,25 @@ for dtype in (torch.bfloat16, torch.float16, torch.float32):
     run([wide512] + [narrow] * 31, -1, False)       # one wide + many narrow (ratio at old limit)
     flat = torch.arange(1024 * 128 + 8, device="cuda", dtype=torch.float32).to(dtype)
     aligned = strided([1024, 128], [256, 1], dtype)
-    run([flat[1:].as_strided([1024, 128], [128, 1]), aligned], -1, expected)  # misaligned base only
-    run([strided([1024, 128], [130, 1], dtype), aligned], -1, expected)       # misaligned stride only
+    run([flat[1:].as_strided([1024, 128], [128, 1]), aligned], -1, expected, kernel="generic")  # misaligned base only
+    run([strided([1024, 128], [130, 1], dtype), aligned], -1, expected, kernel="generic")       # misaligned stride only
 # dtype parity with the native fallback: Shape.cu's non-contiguous dispatch
-# omits Float8_e8m0fnu, so strided cat of it must raise with the opt ON too.
-try:
-    torch.cat([strided([64, 128], [256, 1], torch.float8_e8m0fnu),
-               strided([64, 64], [0, 1], torch.float8_e8m0fnu)], dim=-1)
-    raise SystemExit("e8m0fnu strided cat unexpectedly succeeded")
-except RuntimeError:
-    pass
+# omits shell dtypes such as Float8_e8m0fnu and UInt1..UInt7, so strided cat
+# of them must raise with the opt ON too.
+for dt in (torch.float8_e8m0fnu, torch.uint4):
+    base = torch.empty(64 * 256 + 16, dtype=dt, device="cuda")
+    try:
+        torch.cat([base.as_strided([64, 128], [256, 1]),
+                   base.as_strided([64, 64], [0, 1])], dim=-1)
+        raise SystemExit(f"{dt} strided cat unexpectedly succeeded")
+    except RuntimeError:
+        pass
+# Float4_e2m1fn_x2 IS in the native dispatch: both modes must accept it.
+f4 = torch.empty(1024 * 256 + 16, dtype=torch.float4_e2m1fn_x2, device="cuda")
+run([f4.as_strided([1024, 128], [256, 1]), f4.as_strided([1024, 64], [0, 1])],
+    -1, expected, kernel="vector")
 storage = torch.arange(16384, dtype=torch.float32, device="cuda").to(torch.bfloat16)
-run([storage.as_strided([64, 64], [129, 1]), storage[8192:12288].view(64, 64)], -1, expected)  # inputs share storage (read-only, ok)
+run([storage.as_strided([64, 64], [129, 1]), storage[8192:12288].view(64, 64)], -1, expected, kernel="generic")  # inputs share storage (read-only, ok)
 big = torch.arange(64 * 448, dtype=torch.float32, device="cuda").to(torch.bfloat16)
 run([big.as_strided([64, 128], [200, 1]), big[64 * 128:64 * 224].view(64, 96)], -1, False,
     out=big[64 * 224:].view(64, 224))  # out aliases input storage
