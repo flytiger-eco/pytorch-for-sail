@@ -20,7 +20,7 @@ on:
       nccl-url:
         description: NCCL package URL; replaces any bundled PCCL
         type: string
-        default: https://pkg.flytiger-eco.com/artifactory/generic-local/NCCL/v2.2.3/nccl-2.27.3-v13_ubuntu2404_sdk-v2.2.3.tar.gz
+        default: https://pkg.flytiger-eco.com/artifactory/generic-local/NCCL/v2.3.0/nccl-2.30.4-v13_ubuntu2404_sdk-v2.3.0.tar.gz
       cuda-arch-list:
         description: CUDA architectures; empty uses board defaults; 8.0a;8.9 builds both
         type: string
