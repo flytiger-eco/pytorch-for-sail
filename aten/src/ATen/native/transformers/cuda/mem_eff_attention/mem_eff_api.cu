@@ -881,6 +881,18 @@ mem_efficient_attention_backward_cutlass_origin(
       rng_offset = read_i64(philox_offset);
     } else {
       // Inside graph capture the kernel reads the seed/offset device pointers.
+      // Outside capture they live on CPU and are read on the host above, so the
+      // query device is only required when the pointers are handed to the kernel.
+      check_cutlass3_same_device(
+          philox_seed,
+          query,
+          "philox_seed",
+          "mem_efficient_attention_backward_cutlass_origin (cutlass3)");
+      check_cutlass3_same_device(
+          philox_offset,
+          query,
+          "philox_offset",
+          "mem_efficient_attention_backward_cutlass_origin (cutlass3)");
       rng_captured = true;
     }
   }
