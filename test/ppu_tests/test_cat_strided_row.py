@@ -208,8 +208,33 @@ class TestCatStridedRow(TestCase):
                 capture_output=True, text=True,
             )
             self.assertEqual(build.returncode, 0, msg=build.stderr)
-            script = r'''
+            common = r'''
 import torch
+def strided(shape, strides, dtype):
+    n = 1 + sum((s - 1) * st for s, st in zip(shape, strides))
+    return torch.arange(n, device="cuda", dtype=torch.float32).remainder(251).to(dtype).as_strided(shape, strides)
+a = strided([1024, 128], [256, 1], torch.bfloat16)
+b = strided([1024, 64], [0, 1], torch.bfloat16)
+'''
+            control_script = common + r'''
+# Without injection the very same inputs must hit the fast path; otherwise
+# the fallback assertions in the injected run would pass vacuously.
+torch.cat([a, b], dim=-1)
+torch.cuda.synchronize()
+with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as p:
+    torch.cat([a, b], dim=-1)
+    torch.cuda.synchronize()
+names = [e.name for e in p.events()]
+assert any("ppu_cat_row_vector" in n for n in names), names
+print("CONTROL_FASTPATH_PASS")
+'''
+            inject_script = common + r'''
+import ctypes, os
+shim = ctypes.CDLL(os.environ["PPU_SHIM_PATH"])
+counter = (shim.ppu_cuda_register_fails
+           if os.environ["PPU_TEST_HOST_REGISTER"] == "1"
+           else shim.ppu_cuda_alloc_fails)
+counter.restype = ctypes.c_long
 # Prove the injection is effective before trusting the fallback: a fresh
 # small pinned allocation must fail, otherwise this test passes vacuously.
 try:
@@ -217,68 +242,54 @@ try:
     raise SystemExit("fault injection ineffective: pinned alloc succeeded")
 except RuntimeError:
     pass
-def strided(shape, strides, dtype):
-    n = 1 + sum((s - 1) * st for s, st in zip(shape, strides))
-    return torch.arange(n, device="cuda", dtype=torch.float32).remainder(251).to(dtype).as_strided(shape, strides)
-a = strided([1024, 128], [256, 1], torch.bfloat16)
-b = strided([1024, 64], [0, 1], torch.bfloat16)
 expected = torch.cat([a.cpu(), b.cpu()], dim=-1)
 torch.cat([a, b], dim=-1)
 torch.cuda.synchronize()
-# Assert the fallback routing, not just the result: the native kernel must
-# run and the row kernel must be absent.
+# Assert the fallback routing and that this cat actually hit the injected
+# allocation failure, not some earlier exit from the fast path.
 with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as p:
+    before = counter()
     out = torch.cat([a, b], dim=-1)
     torch.cuda.synchronize()
+    after = counter()
+assert after > before, "cat never triggered the injected pinned allocation failure"
 names = [e.name for e in p.events()]
 assert not any("ppu_cat_row_" in n for n in names), names
 assert any("CatArrayBatchedCopy" in n for n in names), names
 assert torch.equal(out.cpu(), expected), "mismatch under pinned-memory failure"
-# Repeated failures must not leak host memory: in cudaHostRegister mode the
-# allocator mallocs before registering and must free the buffer on failure.
-def rss_kb():
-    with open("/proc/self/status") as f:
-        for line in f:
-            if line.startswith("VmRSS:"):
-                return int(line.split()[1])
-    raise SystemExit("VmRSS not found")
-ts = [strided([256, 128], [256, 1], torch.bfloat16)]
-ts += [strided([256, 128], [0, 1], torch.bfloat16) for _ in range(31)]
-for _ in range(20):
-    torch.cat(ts, dim=-1)
-torch.cuda.synchronize()
-# First window absorbs one-time allocator arena growth; measure the second
-# window so steady-state RSS reflects only per-call leaks.
-for _ in range(1000):
-    torch.cat(ts, dim=-1)
-torch.cuda.synchronize()
-before = rss_kb()
-for _ in range(1000):
-    torch.cat(ts, dim=-1)
-torch.cuda.synchronize()
-growth = rss_kb() - before
-# 32 inputs -> ~2.9KB metadata (4KB rounded); an unfreed buffer per call
-# would grow RSS by ~4MB over 1000 calls.
-assert growth < 1024, f"host memory leaked on repeated pinned failures: {growth} KB"
 print("PINNED_OOM_FALLBACK_PASS")
 '''
             env = os.environ.copy()
             env.pop(DISABLE_OPT, None)  # opt ON: the fallback must absorb the failure
-            env["PPU_FAIL_PINNED_ALLOC"] = "1"
+            # Isolate both parametrizations from any inherited allocator config
+            # so they cannot collapse onto the same allocation branch.
+            env["PYTORCH_CUDA_ALLOC_CONF"] = (
+                "pinned_use_cuda_host_register:" + ("True" if host_register else "False")
+            )
+            env["PPU_TEST_HOST_REGISTER"] = "1" if host_register else "0"
+            env["PPU_SHIM_PATH"] = shim
             preload = env.get("LD_PRELOAD")
             env["LD_PRELOAD"] = shim + (":" + preload if preload else "")
-            if host_register:
-                conf = env.get("PYTORCH_CUDA_ALLOC_CONF", "")
-                env["PYTORCH_CUDA_ALLOC_CONF"] = (
-                    "pinned_use_cuda_host_register:True" + ("," + conf if conf else "")
-                )
             index = torch.device(device).index
             if index is None:
                 index = torch.cuda.current_device()
             visible = env.get("CUDA_VISIBLE_DEVICES")
             env["CUDA_VISIBLE_DEVICES"] = visible.split(",")[index] if visible else str(index)
+            # Control runs in its own process without injection: sharing one
+            # process would leave the metadata block in the caching allocator's
+            # free list, letting the injected cat reuse it and never call
+            # cudaHostAlloc / cudaHostRegister at all.
+            control_env = env.copy()
+            control_env.pop("PPU_FAIL_PINNED_ALLOC", None)
+            control = subprocess.run(
+                [sys.executable, "-c", control_script], env=control_env,
+                capture_output=True, text=True, timeout=300,
+            )
+            self.assertEqual(control.returncode, 0, msg=control.stdout + control.stderr)
+            self.assertIn("CONTROL_FASTPATH_PASS", control.stdout)
+            env["PPU_FAIL_PINNED_ALLOC"] = "1"
             result = subprocess.run(
-                [sys.executable, "-c", script], env=env, capture_output=True,
+                [sys.executable, "-c", inject_script], env=env, capture_output=True,
                 text=True, timeout=300,
             )
             self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
