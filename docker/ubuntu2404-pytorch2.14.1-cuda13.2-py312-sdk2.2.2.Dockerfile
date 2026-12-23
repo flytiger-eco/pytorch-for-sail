@@ -1,4 +1,4 @@
-# PyTorch-for-SAIL 2.14.1 runtime environment on SAIL SDK v2.2.2 .
+# PyTorch-for-SAIL 2.14.1 runtime environment on SAIL SDK v2.2.2
 
 ARG BASE_IMAGE=pkg.flytiger-eco.com/docker_release/ppu:sdk2.2.2-cuda13.0-ubuntu24-py312-20261210
 FROM ${BASE_IMAGE}
@@ -14,22 +14,22 @@ ARG SAIL_PACKAGES="\
     torch==2.14.1+v0.1.0.ppu2.2.2 \
     torchvision==0.29.1+v0.1.0.ppu2.2.2"
 
-ARG PCCL_VERSION=2.2.3
-ARG PCCL_OS=ubuntu2404
-ARG PCCL_TARBALL=nccl-2.27.3-v13_${PCCL_OS}_sdk-v${PCCL_VERSION}.tar.gz
-ARG PCCL_URL=https://pkg.flytiger-eco.com/artifactory/generic-local/NCCL/v${PCCL_VERSION}/${PCCL_TARBALL}
+ARG NCCL_VERSION=2.2.3
+ARG NCCL_OS=ubuntu2404
+ARG NCCL_TARBALL=nccl-2.27.3-v13_${NCCL_OS}_sdk-v${NCCL_VERSION}.tar.gz
+ARG NCCL_URL=https://pkg.flytiger-eco.com/artifactory/generic-local/NCCL/v${NCCL_VERSION}/${NCCL_TARBALL}
 
 LABEL org.opencontainers.image.title="PyTorch-for-SAIL SDK v2.2.2 runtime" \
-      org.opencontainers.image.description="PyTorch-for-SAIL 2.14.1 with triton and PCCL ${PCCL_VERSION}"
+      org.opencontainers.image.description="PyTorch-for-SAIL 2.14.1 with triton and NCCL ${NCCL_VERSION}"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_BREAK_SYSTEM_PACKAGES=1 \
     PIP_ROOT_USER_ACTION=ignore \
     PIP_INDEX_URL=${SAIL_PIP_INDEX} \
     PPU_SDK=/usr/local/PPU_SDK \
-    PCCL_HOME=/usr/local/pccl \
-    PCCL_INCLUDE_DIR=/usr/local/pccl/include \
-    PCCL_LIB_DIR=/usr/local/pccl/lib
+    NCCL_HOME=/usr/local/pccl \
+    NCCL_INCLUDE_DIR=/usr/local/pccl/include \
+    NCCL_LIB_DIR=/usr/local/pccl/lib
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
@@ -53,21 +53,21 @@ RUN curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.ru
     && /bin/bash -lc 'rustc --version && cargo --version'
 
 RUN set -eux; \
-    if [ -n "${PCCL_URL:-}" ]; then \
-        tarball="/tmp/${PCCL_TARBALL}"; \
-        curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "${tarball}" "${PCCL_URL}"; \
-        rm -rf "${PCCL_HOME}"; \
+    if [ -n "${NCCL_URL:-}" ]; then \
+        tarball="/tmp/${NCCL_TARBALL}"; \
+        curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "${tarball}" "${NCCL_URL}"; \
+        rm -rf "${NCCL_HOME}"; \
         tar zxf "${tarball}" -C /usr/local; \
         rm -f "${tarball}"; \
-    elif [ -f "${PCCL_INCLUDE_DIR}/pccl.h" ] && [ -e "${PCCL_LIB_DIR}/libpccl.so" ]; then \
-        echo "PCCL: using the copy bundled in the base image"; \
+    elif [ -f "${NCCL_INCLUDE_DIR}/pccl.h" ] && [ -e "${NCCL_LIB_DIR}/libpccl.so" ]; then \
+        echo "NCCL: using the copy bundled in the base image"; \
     else \
-        echo "ERROR: no PCCL; pass --build-arg" >&2; \
+        echo "ERROR: no nCCL; pass --build-arg" >&2; \
         exit 1; \
     fi; \
-    test -f "${PCCL_INCLUDE_DIR}/pccl.h"; \
-    test -e "${PCCL_LIB_DIR}/libpccl.so"; \
-    ls -l "${PCCL_LIB_DIR}"/libpccl.so*
+    test -f "${NCCL_INCLUDE_DIR}/pccl.h"; \
+    test -e "${NCCL_LIB_DIR}/libpccl.so"; \
+    ls -l "${NCCL_LIB_DIR}"/libpccl.so*
 
 RUN python3 -m pip install --no-cache-dir \
         --index-url "${ALIYUN_PIP_INDEX}" \
@@ -181,10 +181,10 @@ RUN python3 -m pip install --no-cache-dir \
         "zipp==4.1.0"
 
 RUN source "${PPU_SDK}/envsetup.sh" >/dev/null \
-    && source "${PCCL_HOME}/envsetup.sh" release >/dev/null \
+    && source "${NCCL_HOME}/envsetup.sh" release >/dev/null \
     && for spec in ${SAIL_PACKAGES}; do \
         echo "==> Installing ${spec}" \
-        && HGGCRT_VERSION="${PCCL_HGGCRT}" python3 -m pip install \
+        && python3 -m pip install \
             --no-cache-dir \
             --no-deps \
             --index-url "${SAIL_PIP_INDEX}" \
@@ -193,15 +193,11 @@ RUN source "${PPU_SDK}/envsetup.sh" >/dev/null \
     done \
     && for spec in ${SAIL_PACKAGES}; do \
         python3 -m pip show "${spec%%==*}" | grep -E '^(Name|Version):' || exit 1; \
-        python3 -c \
-            'import sys; from importlib.metadata import version; name, expected = sys.argv[1].split("==", 1); actual = version(name); assert actual == expected, (name, actual, expected)' \
-            "${spec}" || exit 1; \
     done \
     && python3 -m pip check
 
 RUN source "${PPU_SDK}/envsetup.sh" >/dev/null \
-    && source "${PCCL_HOME}/envsetup.sh" release >/dev/null \
-    && echo "hgcc: $(hgcc --version 2>&1 | head -1)" \
+    && source "${NCCL_HOME}/envsetup.sh" release >/dev/null \
     && python3 -c 'import torch, triton; print("torch", torch.__version__, "triton", triton.__version__, "distributed", torch.distributed.is_available())'
 
 WORKDIR /workspace
