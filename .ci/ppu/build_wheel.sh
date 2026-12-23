@@ -15,7 +15,7 @@ export DEBIAN_FRONTEND=noninteractive PIP_BREAK_SYSTEM_PACKAGES=1
 export PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 apt-get update
 apt-get install -y --no-install-recommends \
-  build-essential ca-certificates git ccache cmake ninja-build patch pkg-config \
+  build-essential ca-certificates curl git ccache cmake ninja-build patch pkg-config \
   python3-dev libffi-dev libssl-dev libopenblas-dev libjpeg-dev libpng-dev \
   libgflags-dev libgoogle-glog-dev libprotobuf-dev protobuf-compiler libsndfile1-dev
 python3 -m pip install -r "$COMPAT_ROOT/pytorch/requirements.txt" \
@@ -27,6 +27,15 @@ python3 -m pip check
 export PYTORCH_DIR="${PYTORCH_DIR:-$COMPAT_ROOT/pytorch}"
 cd "$PYTORCH_DIR"
 export PIP_BREAK_SYSTEM_PACKAGES=1
+
+export NCCL_URL="${NCCL_URL:-https://pkg.flytiger-eco.com/artifactory/generic-local/NCCL/v2.2.3/nccl-2.27.3-v13_ubuntu2404_sdk-v2.2.3.tar.gz}"
+NCCL_TARBALL="/tmp/$(basename "$NCCL_URL")"
+echo "[build_wheel] Downloading NCCL: $NCCL_URL"
+curl -fSL --retry 3 -o "$NCCL_TARBALL" "$NCCL_URL"
+echo "[build_wheel] Extracting NCCL to /usr/local/"
+tar -zxf "$NCCL_TARBALL" -C /usr/local/
+test -f /usr/local/pccl/envsetup.sh
+
 source /usr/local/PPU_SDK/envsetup.sh
 source /usr/local/pccl/envsetup.sh
 export CUDA_HOME=/usr/local/PPU_SDK/CUDA_SDK
