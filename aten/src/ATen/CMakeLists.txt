@@ -169,6 +169,14 @@ if(USE_PPU)
 endif()
 file(GLOB native_cuda_cpp CONFIGURE_DEPENDS "native/cuda/*.cpp")
 if(USE_PPU)
+  # PPU0015 (sm89) bf16 grouped GEMM eager fast path: the device object is built
+  # by hgcc from PPUGroupedMM.cu (see the hgcc block below). That source includes
+  # actlize headers under include/ppu/, which only exist in actlize v0.8.0; this
+  # tree pins actlize v1.0.0, where they sit flat under include/. Keep the path
+  # off until the kernel is ported. When off, the host wrapper is compiled as its
+  # stub (try_grouped_mm_bf16 always returns false -> native routing). The
+  # stub define is applied in caffe2/CMakeLists.txt, where torch_cuda is created.
+  option(USE_PPU_GROUPED_MM "Build the PPU0015 (sm89) ACTLIZE bf16 grouped GEMM eager fast path" OFF)
   # Host admission wrapper for the hgcc-compiled grouped GEMM device object.
   # The .cu in this dir is deliberately NOT globbed (hgcc custom command below).
   file(GLOB ppu_grouped_mm_cuda_cpp CONFIGURE_DEPENDS "native/cuda/ppu_opt_grouped_mm_kernels/*.cpp")
@@ -466,7 +474,9 @@ endif()
 # (the nvcc wrapper cannot compile include/ppu headers against the hggc
 # runtime). Recipe mirrors third_party/flash-attention/csrc/actlize/cmake/
 # PPUToolchain.cmake; the resulting object is linked into torch_cuda.
-if(USE_PPU)
+# Skipped unless USE_PPU_GROUPED_MM is ON: the headers it needs are absent from
+# the actlize v1.0.0 pinned in this tree (see the option above).
+if(USE_PPU AND USE_PPU_GROUPED_MM)
   set(PPU_SDK_ROOT "/usr/local/PPU_SDK" CACHE PATH "PPU SDK root")
   set(_ppu_cutlass_root "${PROJECT_SOURCE_DIR}/third_party/cutlass")
   find_package(Git REQUIRED)
