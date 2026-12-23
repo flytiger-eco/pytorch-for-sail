@@ -20,7 +20,7 @@ on:
       nccl-url:
         description: NCCL package URL; replaces any bundled PCCL
         type: string
-        default: https://pkg.flytiger-eco.com/artifactory/generic-local/NCCL/v2.2.3/nccl-2.27.3-v13_ubuntu2404_sdk-v2.2.3.tar.gz
+        default: https://pkg.flytiger-eco.com/artifactory/generic-local/NCCL/v2.3.0/nccl-2.30.4-v13_ubuntu2404_sdk-v2.3.0.tar.gz
       cuda-arch-list:
         description: CUDA architectures; empty uses board defaults; 8.0a;8.9 builds both
         type: string
@@ -469,11 +469,6 @@ jobs:
         id: collect
         env:
           SOURCE_COMMIT: ${{ steps.source-commit.outputs.commit }}
-          BUILD_TIME_SEC: ${{ steps.build.outputs.build-time-sec }}
-          MATCHED_KEY: ${{ steps.ccache.outputs.cache-matched-key }}
-          CCACHE_HIT_RATE: ${{ steps.ccache-stats.outputs.hit-rate }}
-          CACHE_BRANCH: ${{ inputs.cache-branch || github.event.pull_request.base.ref || github.ref_name }}
-          SAVE_CCACHE: ${{ inputs.save-ccache }}
         run: |
           # Make root-owned artifacts readable by the runner.
           # Fix ownership before globbing.
@@ -491,41 +486,18 @@ jobs:
             exit 1
           fi
 
-          for metadata in ppu-test-source.tar.gz ppu-test-source.sha256 ppu-source-commit; do
-            test -f "dist/${metadata}"
-          done
-          (cd dist && sha256sum -c ppu-test-source.sha256)
-          upstream_commit=$(cat dist/ppu-source-commit)
           wheel_name=$(basename "${whls[0]}")
-          # Sanitize artifact names.
+          # 保留构建环境与源码提交，区分不同构建的 wheel 制品。
           env_slug=$(printf '%s' "${BUILD_ENVIRONMENT}" | tr -c '[:alnum:]._-' '-')
           echo "wheel-name=${wheel_name}" >> "$GITHUB_OUTPUT"
-          echo "artifact-name=ppu-wheel-${env_slug}-${SOURCE_COMMIT}-${upstream_commit:0:7}" >> "$GITHUB_OUTPUT"
-
-          {
-            echo "### PPU build artifacts"
-            echo ""
-            echo "- Image: \`${DOCKER_IMAGE}\`"
-            echo "- Architectures: \`${TORCH_CUDA_ARCH_LIST}\`"
-            echo "- Compat commit: \`${SOURCE_COMMIT}\`"
-            echo "- Upstream commit: \`${upstream_commit}\`"
-            echo "- Cache branch: \`${CACHE_BRANCH}\`(save: \`${SAVE_CCACHE}\`)"
-            echo "- Cache: \`${MATCHED_KEY:-miss (cold build)}\`"
-            echo "- Cache hits: \`${CCACHE_HIT_RATE:-no stats}\`"
-            echo "- whl: \`${wheel_name}\` ($(du -h "${whls[0]}" | cut -f1))"
-            echo "- Build seconds: \`${BUILD_TIME_SEC:-stamp reused}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "artifact-name=ppu-wheel-${env_slug}-${SOURCE_COMMIT}" >> "$GITHUB_OUTPUT"
 
       - name: Upload wheel artifact
         if: ${{ inputs.upload-wheel }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.collect.outputs.artifact-name }}
-          path: |
-            dist/torch-*.whl
-            dist/ppu-test-source.tar.gz
-            dist/ppu-test-source.sha256
-            dist/ppu-source-commit
+          path: dist/torch-*.whl
           if-no-files-found: error
           retention-days: 14
           overwrite: true

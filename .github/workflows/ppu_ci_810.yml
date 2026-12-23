@@ -155,6 +155,12 @@ jobs:
             echo "- Build: ${BUILD_RUN_URL}"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Prepare PyTorch test sources
+        shell: bash
+        run: |
+          git clone --single-branch -b v2.14.1 \
+            https://github.com/t-head/pytorch-for-sail.git pytorch
+
       - name: "810E (1 PPU) CUDA smoke tests"
         uses: flytiger-eco/shared-workflows/cluster-task@main
         with:
@@ -282,6 +288,12 @@ jobs:
             echo "- Wheel: \`${wheel_name}\`"
             echo "- Build: ${BUILD_RUN_URL}"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare PyTorch test sources
+        shell: bash
+        run: |
+          git clone --single-branch -b v2.14.1 \
+            https://github.com/t-head/pytorch-for-sail.git pytorch
 
       - name: "810E (1 PPU) CUDA inductor performance tests"
         uses: flytiger-eco/shared-workflows/cluster-task@main

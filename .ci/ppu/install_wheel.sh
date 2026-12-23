@@ -67,7 +67,7 @@ fi
 
 (
     cd /tmp
-    python - "$REPO_ROOT" "${PPU_UPSTREAM_COMMIT:-}" <<'PY'
+    python - "$REPO_ROOT" <<'PY'
 import sys
 
 import torch
@@ -81,9 +81,6 @@ print("device_count", torch.cuda.device_count())
 
 if torch.__file__.startswith(repo_root):
     sys.exit(f"[wheel] Imported torch from the source tree ({torch.__file__}); whl not in effect")
-expected_commit = sys.argv[2]
-if expected_commit and torch.version.git_version != expected_commit:
-    sys.exit(f"[wheel] Source commit mismatch: {torch.version.git_version} != {expected_commit}")
 PY
 )
 
