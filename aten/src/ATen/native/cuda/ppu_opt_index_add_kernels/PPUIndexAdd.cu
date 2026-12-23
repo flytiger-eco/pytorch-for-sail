@@ -182,7 +182,8 @@ bool try_launch_index_add_opt(
 
   // Query cached properties of the current device rather than caching the first device's eligibility.
   const auto* prop = at::cuda::getCurrentDeviceProperties();
-  if (prop->major != 8 || prop->minor != 9) {
+  // major * 10 + minor (e.g. 89 for SM89) keeps later architectures eligible.
+  if (prop->major * 10 + prop->minor < 89) {
     return false;
   }
   int64_t inner = 1;
