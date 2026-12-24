@@ -20,7 +20,7 @@ using namespace cute;
 
 template <typename Traits>
 CUTLASS_DEVICE void fmha_fwd_device(FmhaFwdParams const& params, char* smem_raw) {
-#if defined(__HGGC_ARCH__) && (__HGGC_ARCH__ == 100 || __HGGC_ARCH__ == 150)
+#if defined(__HGGC_ARCH__) && (__HGGC_ARCH__ == 100 || __HGGC_ARCH__ == 150 || __HGGC_ARCH__ == 170)
   using Element = typename Traits::Element;
   using TiledMma = typename Traits::TiledMma;
   using TensorStorage = typename Traits::TensorStorage;
