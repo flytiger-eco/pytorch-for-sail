@@ -77,8 +77,9 @@ struct Allreduce<2> {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-// Convert acc layout from PPU0010 MMA layout (size<0> == 8) or PPU0015/SM90
-// layout (rank<0> == 3) to (nrow, ncol).
+// Convert acc layout from PPU0010 MMA layout (size<0> == 8), the PPU0015/SM90
+// layout (rank<0> == 3) or the arch 170 m16n8 atom layout (size<0> == 4,
+// rank<0> == 2) to (nrow, ncol).
 template <bool Transposed = false, typename Layout0>
 CUTLASS_DEVICE auto convert_layout_acc_rowcol(Layout0 acc_layout) {
   if constexpr (decltype(rank<0>(acc_layout))::value == 3) {  // PPU0015 / SM90
@@ -91,6 +92,17 @@ CUTLASS_DEVICE auto convert_layout_acc_rowcol(Layout0 acc_layout) {
                          make_layout(get<0, 0>(l), get<0, 2>(l), get<2>(l)));
     } else {
       return make_layout(make_layout(get<0, 0>(l), get<0, 2>(l), get<2>(l)),
+                         make_layout(get<0, 1>(l), get<1>(l)));
+    }
+  } else if constexpr (decltype(size<0>(acc_layout))::value == 4) {  // arch 170, m16n8 atom
+    // Ported from flex-flash-attention hopper/utils.h (arch > 150 branch).
+    static_assert(decltype(rank(acc_layout))::value == 3);
+    auto l = logical_divide(acc_layout, Shape<_2>{});  // ((2, 2), MMA_M, MMA_N)
+    if constexpr (!Transposed) {
+      return make_layout(make_layout(get<0, 1>(l), get<1>(l)),
+                         make_layout(get<0, 0>(l), get<2>(l)));
+    } else {
+      return make_layout(make_layout(get<0, 0>(l), get<2>(l)),
                          make_layout(get<0, 1>(l), get<1>(l)));
     }
   } else {  // PPU0010
@@ -110,22 +122,32 @@ CUTLASS_DEVICE auto convert_layout_acc_rowcol(Layout0 acc_layout) {
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 // Reinterpret the fp32 accumulator fragment as the A-operand registers of the
-// PPU0015 16x16x16 MMA (its A layout equals the C layout for 16-bit inputs),
-// so the softmax probabilities feed the PV gemm from registers. Only the
-// rank<0> == 3 (PPU0015 / SM90) layout is handled; PPU0010 keeps the
-// identity-MMA conversion in convert_acc.
-// Ported from flex-flash-attention hopper/utils.h convert_layout_acc_Aregs.
+// PV gemm, so the softmax probabilities feed the PV gemm from registers.
+// Two accumulator layouts are handled:
+//  - rank<0> == 3 (PPU0015 16x16x16 atom): the fp32 accumulator layout already
+//    equals the 16-bit A layout, only the type is converted.
+//  - size<0> == 4 (arch 170 m16n8x16 atom): converted to the ((4, 2), MMA_M,
+//    MMA_N / 2) A layout, ported from flex-flash-attention hopper/utils.h
+//    convert_layout_acc_Aregs (arch > 150 branch).
+// PPU0010 keeps the identity-MMA conversion in convert_acc.
 template <typename TiledMma, typename Layout0>
 CUTLASS_DEVICE auto convert_layout_acc_Aregs(Layout0 acc_layout) {
-  static_assert(decltype(rank<0>(acc_layout))::value == 3, "PPU0015 accumulator layout expected");
-  static_assert(decltype(size<0, 0>(acc_layout))::value == 2);
-  static_assert(decltype(size<0, 1>(acc_layout))::value == 2);
-  static_assert(decltype(rank(acc_layout))::value == 3);
   static_assert(sizeof(typename TiledMma::ValTypeA) == 2, "Only 16-bit A operands are supported");
-  auto l = logical_divide(get<0, 2>(acc_layout), Tile<_2>{});  // ((2, N / 16))
-  return make_layout(make_layout(get<0, 0>(acc_layout), get<0, 1>(acc_layout), get<0, 0>(l)),
-                    get<1>(acc_layout),
-                    coalesce(make_layout(get<0, 1>(l), get<2>(acc_layout))));
+  if constexpr (decltype(rank<0>(acc_layout))::value == 3) {  // PPU0015 16x16x16
+    static_assert(decltype(size<0, 0>(acc_layout))::value == 2);
+    static_assert(decltype(size<0, 1>(acc_layout))::value == 2);
+    static_assert(decltype(rank(acc_layout))::value == 3);
+    auto l = logical_divide(get<0, 2>(acc_layout), Tile<_2>{});  // ((2, N / 16))
+    return make_layout(make_layout(get<0, 0>(acc_layout), get<0, 1>(acc_layout), get<0, 0>(l)),
+                      get<1>(acc_layout),
+                      coalesce(make_layout(get<0, 1>(l), get<2>(acc_layout))));
+  } else {  // arch 170, 16x8x16 atom
+    using X = Underscore;
+    static_assert(decltype(size<0>(acc_layout))::value == 4);
+    static_assert(decltype(rank(acc_layout))::value == 3);
+    auto l = logical_divide(acc_layout, Shape<X, X, _2>{});  // (4, MMA_M, (2, MMA_N / 2)))
+    return make_layout(make_layout(get<0>(l), get<2, 0>(l)), get<1>(l), get<2, 1>(l));
+  }
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////

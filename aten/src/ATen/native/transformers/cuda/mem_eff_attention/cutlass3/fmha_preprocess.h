@@ -15,7 +15,7 @@ using namespace cute;
 
 template <typename Traits>
 CUTLASS_DEVICE void fmha_bwd_preprocess_device(FmhaBwdParams const& params) {
-#if defined(__HGGC_ARCH__) && (__HGGC_ARCH__ == 100 || __HGGC_ARCH__ == 150)
+#if defined(__HGGC_ARCH__) && (__HGGC_ARCH__ == 100 || __HGGC_ARCH__ == 150 || __HGGC_ARCH__ == 170)
   using Element = typename Traits::Element;
   static constexpr int kHeadDimV = Traits::kHeadDimV;
   static constexpr int kBlockRows = 128;
