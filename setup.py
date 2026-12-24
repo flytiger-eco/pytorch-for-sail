@@ -2118,13 +2118,9 @@ def main() -> None:
             fa_patch_file = os.path.join(
                 patch_root, "flash_attention_namespace_config.patch"
             )
-            # 2.13's attention.cu mha_varlen_fwd call site passes
-            # num_splits, so the guard patch stays part of the FA
-            # conversion (unlike the 2.11 tree, which does not ship it).
-            fa_num_splits_patch = os.path.join(
-                patch_root, "flash_attention_num_splits_guard.patch"
-            )
-            fa_patches = [fa_patch_file, fa_num_splits_patch]
+            # The 2.10 tree does not ship flash_attention_num_splits_guard.patch:
+            # its attention.cu mha_varlen_fwd call site passes no num_splits.
+            fa_patches = [fa_patch_file]
             # FA key additionally covers the nested actlize submodule HEAD:
             # the general conversion pass converts the bundled actlize too.
             fa_submodules = [fa_root, fa_actlize_root]
