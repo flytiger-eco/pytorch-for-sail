@@ -8,6 +8,9 @@
 #include <ATen/native/Resize.h>
 #include <ATen/native/TypeProperties.h>
 #include <ATen/native/TensorShape.h>
+#if defined(USE_PPU)
+#include <ATen/native/cuda/ppu_opt_cat_kernels/PPUCat.h>
+#endif
 #include <ATen/Dispatch.h>
 #include <ATen/Dispatch_v2.h>
 #include <c10/core/MemoryFormat.h>
@@ -563,6 +566,13 @@ TORCH_IMPL_FUNC(cat_out_cuda)
   }
 
   auto materialized = tensors.materialize();
+
+#if defined(USE_PPU)
+  // PPU fast path for last-dim cat with row-contiguous strided/broadcast inputs.
+  if (at::native::ppu_cat_opt::try_launch_cat_opt(materialized, dim, result)) {
+    return;
+  }
+#endif
 
   // We parallelize the copy if all 6 conditions pass:
   //
