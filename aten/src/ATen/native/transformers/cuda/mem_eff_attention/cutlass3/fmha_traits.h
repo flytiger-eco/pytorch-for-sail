@@ -36,9 +36,19 @@ using namespace cute;
 // match the arch the TU is compiled for; the smem->reg copy atoms and
 // convert_layout_acc_rowcol are keyed off the same arch.
 // Mirrors flex-flash-attention hopper/mainloop_fwd_sm80.hpp (kMinComputeCapability >= 89).
+// Arch 170 (v900) rejects the ppu.tc02 mma instructions, so like FA it uses
+// the standard mma.sync m16n8k16 atoms (16-bit); f32 keeps the arch-100 style
+// ppu.mma m16n16k8 instruction paired with the PPU0015 register layouts.
 template <typename Element>
 using FmhaMmaAtomArch = std::conditional_t<
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 170
+    std::is_same_v<Element, float>,
+    MMA_Atom<FmhaF32Arch170_16x16x8_TN>,
+    std::conditional_t<
+        std::is_same_v<Element, cutlass::half_t>,
+        MMA_Atom<PPU0015_16x8x16_F32F16F16F32_TN>,
+        MMA_Atom<PPU0015_16x8x16_F32BF16BF16F32_TN>>
+#elif defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
     std::is_same_v<Element, float>,
     MMA_Atom<PPU0015_16x16x8_F32F32F32F32_TN>,
     std::conditional_t<
@@ -140,7 +150,17 @@ struct FmhaFwdTraits {
   static constexpr int kNWarps = kNWarps_;
   static constexpr int kStages = kStages_;
   static constexpr bool Q_in_regs = QInRegs_;
-  static constexpr bool UseAIU = UseAIU_;
+  // The AIU TSM-load path needs the arch-100/150 AIU instructions; arch 170
+  // (v900) does not support them (same policy as flex-flash-attention, AIU
+  // only for __HGGC_ARCH__ <= 150), so fall back to the LDSM/cp.async path.
+  static constexpr bool UseAIU =
+      UseAIU_ &&
+#if defined(__HGGC_ARCH__)
+      (__HGGC_ARCH__ == 100 || __HGGC_ARCH__ == 150)
+#else
+      false
+#endif
+      ;
   static_assert(!(UseAIU && std::is_same_v<Element, float>),
                 "AIU TSM load path is only implemented for 16-bit elements");
   static constexpr bool Share_QV_Smem = Q_in_regs;

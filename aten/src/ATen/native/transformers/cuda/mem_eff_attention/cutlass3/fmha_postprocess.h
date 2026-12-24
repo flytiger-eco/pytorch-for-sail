@@ -18,7 +18,7 @@ CUTLASS_DEVICE void fmha_bwd_epilogue_store(
     AccTensor& acc, int thread_idx, TiledMma tiled_mma,
     Element* g_base, int64_t stride_m,
     int row_base, int seqlen_rows, int head_dim, float scale) {
-#if defined(__HGGC_ARCH__) && (__HGGC_ARCH__ == 100 || __HGGC_ARCH__ == 150)
+#if defined(__HGGC_ARCH__) && (__HGGC_ARCH__ == 100 || __HGGC_ARCH__ == 150 || __HGGC_ARCH__ == 170)
   auto thr_mma = tiled_mma.get_thread_slice(thread_idx);
   Tensor cAcc = thr_mma.partition_C(
       make_identity_tensor(Shape<Int<kBlockRows>, Int<kCols>>{}));
