@@ -542,6 +542,14 @@ Tensor sparse_semi_structured_mad_op(
     TORCH_CHECK(is_sm8x,
                 __func__, " : Supported only on GPUs with compute capability "
                 "8.x");
+#if defined(USE_PPU)
+    // PPU 890 (sm_89): the compiler rejects the mma.sp instruction emitted
+    // by the semi-structured sparse kernels; reject at the shared mm/addmm
+    // entry before any kernel launch (a launch would destroy the context).
+    TORCH_CHECK(!(dprops->major == 8 && dprops->minor == 9),
+                __func__, " : semi-structured sparse mm/addmm is not supported "
+                "on PPU 890 (sm_89): compiler rejects mma.sp");
+#endif
 
     // Validate datatypes of input tensors.
     TORCH_CHECK(mat2.dtype() == at::kChar ||
