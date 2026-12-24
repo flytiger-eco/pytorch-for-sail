@@ -16,6 +16,7 @@ ARG NCCL_VERSION=2.3.0
 ARG NCCL_OS=ubuntu2404
 ARG NCCL_TARBALL=nccl-2.30.4-v13_${NCCL_OS}_sdk-v${NCCL_VERSION}.tar.gz
 ARG NCCL_URL=https://pkg.flytiger-eco.com/artifactory/generic-local/NCCL/v${NCCL_VERSION}/${NCCL_TARBALL}
+ARG NVSHMEM_URL=https://pkg.flytiger-eco.com/artifactory/generic-local/NVSHMEM/v2.3.0/nvshmem-3.7.2-v13_ubuntu2404-v2.3.0.tar.gz
 
 LABEL org.opencontainers.image.title="PyTorch-for-SAIL SDK v2.3 runtime" \
       org.opencontainers.image.description="PyTorch-for-SAIL 2.11 with triton and NCCL ${NCCL_VERSION} (SAIL / nccl)"
@@ -65,6 +66,19 @@ RUN set -eux; \
     test -f "${NCCL_INCLUDE_DIR}/pccl.h"; \
     test -e "${NCCL_LIB_DIR}/libpccl.so"; \
     ls -l "${NCCL_LIB_DIR}"/libpccl.so*
+
+RUN curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 \
+        -o /tmp/nvshmem.tar.gz "${NVSHMEM_URL}" \
+    && tar zxf /tmp/nvshmem.tar.gz -C /usr/local \
+    && rm -f /tmp/nvshmem.tar.gz
+
+ENV SAILSHMEM_ROOT=/usr/local/sailSHMEM
+ENV SAILSHMEM_HOME=${SAILSHMEM_ROOT}
+ENV SAILSHMEM_DIR=${SAILSHMEM_HOME} \
+    NVSHMEM_HOME=${SAILSHMEM_ROOT}/nvshmem_wrapper
+ENV NVSHMEM_DIR=${NVSHMEM_HOME} \
+    LD_LIBRARY_PATH=${NVSHMEM_HOME}/lib:${SAILSHMEM_HOME}/lib:${LD_LIBRARY_PATH} \
+    LIBRARY_PATH=${NVSHMEM_HOME}/lib:${LIBRARY_PATH}
 
 RUN python3 -m pip install --no-cache-dir \
         --timeout 300 \
