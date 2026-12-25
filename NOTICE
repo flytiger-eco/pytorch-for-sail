@@ -7,10 +7,10 @@ documentation, all distributed under the BSD 3-Clause License (see the
 LICENSE file).
 
 The patches were originally derived from the public repository
-https://github.com/t-head/pytorch-for-sail (branch v2.14.1, commit
-8b41b061e474), a derivative of PyTorch distributed under the
+https://github.com/t-head/pytorch-for-sail (branch v2.15.0, commit
+31a77fc9c0a7), a derivative of PyTorch distributed under the
 BSD-3-Clause License.  Patch contexts may be refreshed for later
-v2.14.1 revisions; record the actual upstream commit when assembling
+v2.15.0 revisions; record the actual upstream commit when assembling
 sources.  Copyright and license notices from upstream files are retained
 verbatim.  The repository copyright applies to newly added compat code
 and modifications; it does not replace upstream copyright notices.
