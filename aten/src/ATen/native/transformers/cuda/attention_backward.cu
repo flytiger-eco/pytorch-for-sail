@@ -80,6 +80,14 @@ std::string getDeviceArchitecture() {
   return std::to_string(prop.major) + "." + std::to_string(prop.minor);
 }
 
+// major * 10 + minor (e.g. 80 for SM80, 89 for SM89), so that later
+// architectures compare greater than SM89. String comparison on the
+// arch would order "9.0" before "8.9".
+int getDeviceComputeCapability() {
+  const cudaDeviceProp* prop = at::cuda::getCurrentDeviceProperties();
+  return prop->major * 10 + prop->minor;
+}
+
 std::tuple<Tensor, Tensor, Tensor> _flash_attention_backward(
     const Tensor& grad_out,
     const Tensor& query,
@@ -368,15 +376,17 @@ _efficient_attention_backward(
     const std::optional<double> scale,
     std::optional <int64_t> num_splits_key,
     const std::optional<int64_t> window_size,
-    const bool shared_storage_dqdkdv) {
+    const bool shared_storage_dqdkdv,
+    const std::optional<at::Tensor>& seqlen_k) {
 #if defined(USE_MEM_EFF_ATTENTION)
 #ifdef USE_PPU
   // Get device arch
   std::string arch = getDeviceArchitecture();
   TORCH_CHECK(arch != "Error", "getDeviceArchitecture failed!");
   // 1. Abstract for PPU1.0 and PPU1.5 path
-  // 2. PPU1.0 arch: SM80; PPU1.5 arch: SM89
-  if (arch == "8.0") {
+  // 2. PPU1.0 arch: SM80; PPU1.5 and later arch: SM89 and above
+  const int compute_capability = getDeviceComputeCapability();
+  if (compute_capability == 80) {
     // 1. see https://github.com/pytorch/pytorch/commit/9bd6d6e8b02ec1c6285b6ee785e38ec86ce2f1bd
     // pytorch 2.4 update xformers impl here, add window size param for sliding window and shared_storage_dqdkdv param for saving torch.cat usage
     // in PPU not support this feature for now since the xformers embedded here does not update if not necessary
@@ -389,9 +399,14 @@ _efficient_attention_backward(
         cu_seqlens_q_dummy, cu_seqlens_k_dummy, max_seqlen_q,
         max_seqlen_k, logsumexp, dropout_p,
         philox_seed, philox_offset, custom_mask_type,
-        bias_requires_grad, scale, num_splits_key.value_or(0), window_size, shared_storage_dqdkdv);
+        bias_requires_grad, scale, num_splits_key.value_or(0), window_size,
+        shared_storage_dqdkdv, seqlen_k);
     }
 
+    TORCH_CHECK(
+        !(seqlen_k.has_value() && seqlen_k->defined()),
+        "_efficient_attention_backward: `seqlen_k` is only supported by the "
+        "cutlass3 backend");
     if (window_size.has_value()) {
       TORCH_WARN_ONCE("Warning! window_size was used here!");
     }
@@ -406,17 +421,18 @@ _efficient_attention_backward(
       max_seqlen_k, logsumexp, dropout_p,
       philox_seed, philox_offset, custom_mask_type,
       bias_requires_grad, scale, num_splits_key.value_or(0), window_size);
-  } else if (arch == "8.9") {
-    // Abstract for PPU1.5 path
+  } else if (compute_capability >= 89) {
+    // Abstract for PPU1.5 and later path
     return mem_efficient_attention_backward_cutlass_origin(
       grad_out_, query, key, value, kernel_bias, out,
       cu_seqlens_q_dummy, cu_seqlens_k_dummy, max_seqlen_q,
       max_seqlen_k, logsumexp, dropout_p,
       philox_seed, philox_offset, custom_mask_type,
-      bias_requires_grad, scale, num_splits_key.value_or(0), window_size, shared_storage_dqdkdv);
+      bias_requires_grad, scale, num_splits_key.value_or(0), window_size,
+      shared_storage_dqdkdv, seqlen_k);
   } else {
     // Not support Arch
-    TORCH_CHECK(false, "Unsupported architecture: ", arch, ". Only SM80 (8.0) and SM89 (8.9) are supported.");
+    TORCH_CHECK(false, "Unsupported architecture: ", arch, ". Only SM80 (8.0), and SM89 (8.9) or later are supported.");
   }
 #else
   // Abstract for community open source code
@@ -425,7 +441,8 @@ _efficient_attention_backward(
     cu_seqlens_q_dummy, cu_seqlens_k_dummy, max_seqlen_q,
     max_seqlen_k, logsumexp, dropout_p,
     philox_seed, philox_offset, custom_mask_type,
-    bias_requires_grad, scale, num_splits_key.value_or(0), window_size, shared_storage_dqdkdv);
+    bias_requires_grad, scale, num_splits_key.value_or(0), window_size,
+    shared_storage_dqdkdv, seqlen_k);
 #endif // USE_PPU
 #endif // defined(USE_MEM_EFF_ATTENTION)
   TORCH_CHECK(false, "USE_MEM_EFF_ATTENTION was not enabled for build.")
