@@ -1,7 +1,7 @@
 [submodule "pytorch"]
 	path = pytorch
 	url = https://github.com/t-head/pytorch-for-sail.git
-	branch = v2.14.1
+	branch = v2.15.0
 	# setup.sh applies compat patches to the worktree without committing;
 	# hide that content noise but still report gitlink (pinned node) drift.
 	ignore = dirty

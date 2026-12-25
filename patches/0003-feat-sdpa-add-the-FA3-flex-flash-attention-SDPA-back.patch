@@ -1,8 +1,8 @@
 diff --git a/aten/src/ATen/Context.cpp b/aten/src/ATen/Context.cpp
-index 1198069340f..500d0d3641b 100644
+index 4c5bb7dc7c3..60b67685e81 100644
 --- a/aten/src/ATen/Context.cpp
 +++ b/aten/src/ATen/Context.cpp
-@@ -329,6 +329,16 @@ bool Context::userEnabledOverrideableSDP() const {
+@@ -371,6 +371,16 @@ bool Context::userEnabledOverrideableSDP() const {
    return enabled_overrideable;
  }
  
@@ -20,10 +20,10 @@ index 1198069340f..500d0d3641b 100644
    return benchmark_cudnn;
  }
 diff --git a/aten/src/ATen/Context.h b/aten/src/ATen/Context.h
-index 5e60f3db9b0..074477c9bc8 100644
+index 1e1c788a957..53ea52ded32 100644
 --- a/aten/src/ATen/Context.h
 +++ b/aten/src/ATen/Context.h
-@@ -297,6 +297,11 @@ class TORCH_API Context {
+@@ -311,6 +311,11 @@ class TORCH_API Context {
    void setSDPUseOverrideable(bool /*e*/);
    bool userEnabledOverrideableSDP() const;
  
@@ -35,7 +35,7 @@ index 5e60f3db9b0..074477c9bc8 100644
    at::LinalgBackend linalgPreferredBackend() const;
    void setLinalgPreferredBackend(at::LinalgBackend /*b*/);
  
-@@ -482,6 +487,11 @@ class TORCH_API Context {
+@@ -507,6 +512,11 @@ class TORCH_API Context {
    bool _deterministic_fill_uninitialized_memory = true;
    std::array<at::SDPBackend, at::num_sdp_backends> sdp_priority_order = {
        at::SDPBackend::flash_attention,
@@ -47,7 +47,7 @@ index 5e60f3db9b0..074477c9bc8 100644
        at::SDPBackend::efficient_attention,
        at::SDPBackend::math,
        at::SDPBackend::cudnn_attention,
-@@ -492,6 +502,10 @@ class TORCH_API Context {
+@@ -518,6 +528,10 @@ class TORCH_API Context {
    bool enabled_mathSDP = true;
    bool enabled_cudnnSDP = true;
    bool enabled_overrideable = true;
@@ -89,10 +89,10 @@ index 93267a41a45..a82745eaf82 100644
  
  } // namespace at
 diff --git a/aten/src/ATen/native/native_functions.yaml b/aten/src/ATen/native/native_functions.yaml
-index f1ad683b084..80cc234f30d 100644
+index 054e6652901..16920d7d0b7 100644
 --- a/aten/src/ATen/native/native_functions.yaml
 +++ b/aten/src/ATen/native/native_functions.yaml
-@@ -15283,6 +15283,25 @@
+@@ -15298,6 +15298,25 @@
    dispatch:
      CompositeExplicitAutograd: _scaled_dot_product_fused_attention_overrideable_backward
  
@@ -119,10 +119,10 @@ index f1ad683b084..80cc234f30d 100644
    dispatch:
      CUDA: _scaled_dot_product_efficient_attention_cuda
 diff --git a/aten/src/ATen/native/transformers/attention.cpp b/aten/src/ATen/native/transformers/attention.cpp
-index 03f73d09544..ca95d761b4b 100644
+index ca1470d0437..b9a7d290f4b 100644
 --- a/aten/src/ATen/native/transformers/attention.cpp
 +++ b/aten/src/ATen/native/transformers/attention.cpp
-@@ -22,6 +22,8 @@
+@@ -21,6 +21,8 @@
  
  #include <limits>
  #include <utility>
@@ -131,7 +131,7 @@ index 03f73d09544..ca95d761b4b 100644
  
  #ifndef AT_PER_OPERATOR_HEADERS
  #include <ATen/Functions.h>
-@@ -50,6 +52,16 @@
+@@ -45,6 +47,16 @@
  #include <ATen/ops/_scaled_dot_product_fused_attention_overrideable_native.h>
  #include <ATen/ops/_scaled_dot_product_fused_attention_overrideable_backward.h>
  #include <ATen/ops/_scaled_dot_product_fused_attention_overrideable_backward_native.h>
@@ -148,7 +148,7 @@ index 03f73d09544..ca95d761b4b 100644
  #include <ATen/ops/_softmax.h>
  #include <ATen/ops/_transform_bias_rescale_qkv.h>
  #include <ATen/ops/_transform_bias_rescale_qkv_native.h>
-@@ -535,6 +547,68 @@ int64_t _fused_sdp_choice_meta(
+@@ -529,6 +541,68 @@ int64_t _fused_sdp_choice_meta(
    return static_cast<int64_t>(sdp::SDPBackend::math);
  }
  namespace {
@@ -217,7 +217,7 @@ index 03f73d09544..ca95d761b4b 100644
  
  inline void validate_sdpa_input(
      const Tensor& query_,
-@@ -544,6 +618,7 @@ inline void validate_sdpa_input(
+@@ -538,6 +612,7 @@ inline void validate_sdpa_input(
      double dropout_p,
      bool is_causal,
      std::optional<double> scale) {
@@ -225,7 +225,7 @@ index 03f73d09544..ca95d761b4b 100644
    TORCH_CHECK(
        query_.dtype() == key.dtype() && query_.dtype() == value.dtype(),
        "Expected query, key, and value to have the same dtype, but got query.dtype: ",
-@@ -817,16 +892,32 @@ Tensor scaled_dot_product_attention(
+@@ -819,16 +894,32 @@ Tensor scaled_dot_product_attention(
    }
    const auto query_device_type = query_.device().type();
    const auto backend = static_cast<SDPBackend>(choice_int);
@@ -257,8 +257,8 @@ index 03f73d09544..ca95d761b4b 100644
 +        std::cout << "SDPA backend: flash_attention" << std::endl;
        if(query_device_type == DeviceType::CUDA ||
           query_device_type == DeviceType::XPU) {
-         c10::SymInt og_size = query_.sym_size(-1);
-@@ -845,6 +936,8 @@ Tensor scaled_dot_product_attention(
+         c10::SymInt og_size = value.sym_size(-1);
+@@ -847,6 +938,8 @@ Tensor scaled_dot_product_attention(
            query_, key, value, dropout_p, is_causal, attn_mask, scale));
      }
      case SDPBackend::efficient_attention: {
@@ -267,7 +267,7 @@ index 03f73d09544..ca95d761b4b 100644
        if (attn_mask.has_value()) {
          attn_mask.value() = preprocess_mask(attn_mask.value(), query_, key, value);
        }
-@@ -859,6 +952,15 @@ Tensor scaled_dot_product_attention(
+@@ -861,6 +954,15 @@ Tensor scaled_dot_product_attention(
            query_, key, value, attn_mask, dropout_p, is_causal, false /*return_debug_mask*/, scale);
        return std::get<0>(std::move(out_lse_softmax));
      }
@@ -283,7 +283,7 @@ index 03f73d09544..ca95d761b4b 100644
      case SDPBackend::math: {
        const bool any_inputs_require_grad = query_.requires_grad() || key.requires_grad() || value.requires_grad();
        if (query_device_type == c10::kMPS && !(at::GradMode::is_enabled() && any_inputs_require_grad)) {
-@@ -1099,6 +1201,203 @@ _scaled_dot_product_fused_attention_overrideable_backward(
+@@ -1101,6 +1203,203 @@ _scaled_dot_product_fused_attention_overrideable_backward(
    TORCH_CHECK_NOT_IMPLEMENTED(false, "_scaled_dot_product_fused_attention_overrideable_backward not implemented: This is an operator for privateuse1 backends, please use TORCH_LIBRARY_IMPL to override this function ");
  }
  
@@ -488,11 +488,11 @@ index 03f73d09544..ca95d761b4b 100644
      const Tensor& query,
      const Tensor& key,
 diff --git a/aten/src/ATen/native/transformers/cuda/sdp_utils.cpp b/aten/src/ATen/native/transformers/cuda/sdp_utils.cpp
-index 7de3341b02c..78c7b3a987e 100644
+index 8ce404973cd..c768366b5a7 100644
 --- a/aten/src/ATen/native/transformers/cuda/sdp_utils.cpp
 +++ b/aten/src/ATen/native/transformers/cuda/sdp_utils.cpp
-@@ -11,7 +11,12 @@
- #include <ATen/native/DispatchStub.h>
+@@ -9,7 +9,12 @@
+ #include <ATen/detail/CUDAHooksInterface.h>
  #include <ATen/native/transformers/cuda/sdp_utils.h>
  #include <ATen/native/transformers/sdp_utils_cpp.h>
 +// PPU modification: FA3 flex flash attention backend headers
@@ -504,7 +504,7 @@ index 7de3341b02c..78c7b3a987e 100644
  #include <c10/util/env.h>
  #include <c10/util/irange.h>
  #include <array>
-@@ -1044,6 +1049,314 @@ bool is_flash_attention_available() {
+@@ -1187,6 +1192,314 @@ bool is_flash_attention_available() {
  #endif
  }
  
@@ -819,7 +819,7 @@ index 7de3341b02c..78c7b3a987e 100644
  bool can_use_flash_attention(sdp_params const& params, bool debug) {
  #ifndef USE_FLASH_ATTENTION
    if (debug) {
-@@ -1189,7 +1502,11 @@ SDPBackend select_sdp_backend(sdp_params const& kernel_params) {
+@@ -1336,7 +1649,11 @@ SDPBackend select_sdp_backend(sdp_params const& kernel_params) {
    // 3. Math fallback
    auto& ctx = at::globalContext();
    if (!ctx.userEnabledMathSDP() && !ctx.userEnabledFlashSDP() &&
@@ -832,7 +832,7 @@ index 7de3341b02c..78c7b3a987e 100644
      return SDPBackend::error;
    }
    // Get ideal kernel ordering
-@@ -1225,6 +1542,13 @@ SDPBackend select_sdp_backend(sdp_params const& kernel_params) {
+@@ -1372,6 +1689,13 @@ SDPBackend select_sdp_backend(sdp_params const& kernel_params) {
            TORCH_CHECK(false, "Invalid backend");
          }
          break;
@@ -846,7 +846,7 @@ index 7de3341b02c..78c7b3a987e 100644
        default:
          TORCH_CHECK(false, "Invalid backend");
      }
-@@ -1237,6 +1561,10 @@ SDPBackend select_sdp_backend(sdp_params const& kernel_params) {
+@@ -1384,6 +1708,10 @@ SDPBackend select_sdp_backend(sdp_params const& kernel_params) {
    // reason why the kernel was not selected
  
    print_debug = true;
@@ -9247,10 +9247,10 @@ index 00000000000..028d72c7462
 +if __name__ == "__main__":
 +    sys.exit(pytest.main([__file__, "-v"]))
 diff --git a/tools/autograd/derivatives.yaml b/tools/autograd/derivatives.yaml
-index 55e0f644ce4..50f73b4d75c 100644
+index d0ee6fb1e7b..6d68d11a328 100644
 --- a/tools/autograd/derivatives.yaml
 +++ b/tools/autograd/derivatives.yaml
-@@ -2960,6 +2960,13 @@
+@@ -2964,6 +2964,13 @@
    output_differentiability: [True, False, False, False, False, False, False, False, False]
    query, key, value, attn_bias: _scaled_dot_product_fused_attention_overrideable_backward_symint(grad, query, key, value, attn_bias, grad_input_mask, output, logsumexp, cum_seq_q, cum_seq_k, max_q, max_k, dropout_p, is_causal, philox_seed, philox_offset, scale)
  
@@ -9265,13 +9265,13 @@ index 55e0f644ce4..50f73b4d75c 100644
  - name: _fft_r2c(Tensor self, int[] dim, int normalization, bool onesided) -> Tensor
    self: fft_r2c_backward(grad, dim, normalization, onesided, self.sym_size(dim.back()))
 diff --git a/torch/_C/__init__.pyi.in b/torch/_C/__init__.pyi.in
-index 92b5bd335c0..d06605f8454 100644
+index 0b0a5425b96..700f981d4e6 100644
 --- a/torch/_C/__init__.pyi.in
 +++ b/torch/_C/__init__.pyi.in
-@@ -1209,6 +1209,9 @@ def _get_flash_sdp_enabled() -> _bool: ...  # THPModule_userEnabledFusedSDP
- def _set_sdp_use_flash(arg: _bool) -> None: ...  # THPModule_setSDPUseFlash
- def _get_fa3_sdp_enabled() -> _bool: ...  # THPModule_userEnabledFA3SDP
+@@ -1212,6 +1212,9 @@ def _get_fa3_sdp_enabled() -> _bool: ...  # THPModule_userEnabledFA3SDP
  def _set_sdp_use_fa3(arg: _bool) -> None: ...  # THPModule_setSDPUseFA3
+ def _get_fa4_sdp_enabled() -> _bool: ...  # THPModule_userEnabledFA4SDP
+ def _set_sdp_use_fa4(arg: _bool) -> None: ...  # THPModule_setSDPUseFA4
 +# PPU modification: flex flash attention SDPA support.
 +def _get_flex_flash_attention_sdp_enabled() -> _bool: ...
 +def _set_sdp_use_flex_flash_attention(arg: _bool) -> None: ...
@@ -9279,10 +9279,10 @@ index 92b5bd335c0..d06605f8454 100644
  def _set_sdp_use_mem_efficient(
      arg: _bool,
 diff --git a/torch/_dynamo/trace_rules.py b/torch/_dynamo/trace_rules.py
-index b72b316d995..a569ff8e711 100644
+index 6b014cdaddb..2ef1e6f7e25 100644
 --- a/torch/_dynamo/trace_rules.py
 +++ b/torch/_dynamo/trace_rules.py
-@@ -2401,6 +2401,12 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
+@@ -2434,6 +2434,12 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
      TorchInGraphFunctionVariable,
  )
  
@@ -9296,10 +9296,10 @@ index b72b316d995..a569ff8e711 100644
  if sys.version_info >= (3, 11):
      torch_c_binding_in_graph_functions["math.exp2"] = TorchInGraphFunctionVariable
 diff --git a/torch/_dynamo/variables/builder.py b/torch/_dynamo/variables/builder.py
-index d6514d90222..ed5362ef6f5 100644
+index e53b286cc37..4a0da1d8a1a 100644
 --- a/torch/_dynamo/variables/builder.py
 +++ b/torch/_dynamo/variables/builder.py
-@@ -4225,6 +4225,12 @@ def handle_traced_output(
+@@ -4370,6 +4370,12 @@ def handle_traced_output(
              torch._C._is_autocast_available,
              "is_integer",
          ]
@@ -9313,10 +9313,10 @@ index d6514d90222..ed5362ef6f5 100644
      ):
          set_example_value(proxy.node, example_value)
 diff --git a/torch/_inductor/lowering.py b/torch/_inductor/lowering.py
-index a124b6ff8ad..30f829d1a22 100644
+index c4f462d7025..145b0e452ab 100644
 --- a/torch/_inductor/lowering.py
 +++ b/torch/_inductor/lowering.py
-@@ -3937,6 +3937,19 @@ make_fallback(
+@@ -4006,6 +4006,19 @@ make_fallback(
      sdpa_constraint,
      warn=False,
  )
@@ -9337,10 +9337,10 @@ index a124b6ff8ad..30f829d1a22 100644
      aten._scaled_dot_product_cudnn_attention.default,
      sdpa_constraint,
 diff --git a/torch/_subclasses/fake_impls.py b/torch/_subclasses/fake_impls.py
-index 01f3c46107a..d247fe10286 100644
+index c941eb3b177..52b3d12eea1 100644
 --- a/torch/_subclasses/fake_impls.py
 +++ b/torch/_subclasses/fake_impls.py
-@@ -267,6 +267,53 @@ def dispatch_to_op_implementations_dict(
+@@ -268,6 +268,53 @@ def dispatch_to_op_implementations_dict(
      return op_implementations_dict[func](fake_mode, func, *args, **kwargs)
  
  
@@ -9395,7 +9395,7 @@ index 01f3c46107a..d247fe10286 100644
  @register_op_impl([*_like_tensor_constructors])
  def constructors(
 diff --git a/torch/backends/cuda/__init__.py b/torch/backends/cuda/__init__.py
-index 6b0f7f7fe94..dcb86871209 100644
+index 3a0c302a494..9263e3f9ac2 100644
 --- a/torch/backends/cuda/__init__.py
 +++ b/torch/backends/cuda/__init__.py
 @@ -30,6 +30,14 @@ __all__ = [
@@ -9413,7 +9413,7 @@ index 6b0f7f7fe94..dcb86871209 100644
      "allow_fp16_bf16_reduction_math_sdp",
      "fp16_bf16_reduction_math_sdp_allowed",
      "is_flash_attention_available",
-@@ -561,6 +569,27 @@ def enable_math_sdp(enabled: bool):
+@@ -564,6 +572,27 @@ def enable_math_sdp(enabled: bool):
      torch._C._set_sdp_use_math(enabled)
  
  
@@ -9442,10 +9442,10 @@ index 6b0f7f7fe94..dcb86871209 100644
      r"""
      .. warning:: This flag is beta and subject to change.
 diff --git a/torch/csrc/Module.cpp b/torch/csrc/Module.cpp
-index 075e0dfac35..db62754320d 100644
+index a2f930ab875..c74f648f245 100644
 --- a/torch/csrc/Module.cpp
 +++ b/torch/csrc/Module.cpp
-@@ -1113,6 +1113,27 @@ static PyObject* THPModule_userEnabledOverrideableSDP(
+@@ -1140,6 +1140,27 @@ static PyObject* THPModule_userEnabledOverrideableSDP(
    else
      Py_RETURN_FALSE;
  }
@@ -9473,7 +9473,7 @@ index 075e0dfac35..db62754320d 100644
  static PyObject* THPModule_setSDPUseCuDNN(PyObject* _unused, PyObject* arg) {
    HANDLE_TH_ERRORS
    TORCH_CHECK(
-@@ -2121,6 +2142,13 @@ static std::initializer_list<PyMethodDef> TorchMethods = {
+@@ -2146,6 +2167,13 @@ static std::initializer_list<PyMethodDef> TorchMethods = {
       THPModule_setSDPUseOverrideable,
       METH_O,
       nullptr},
@@ -9487,7 +9487,7 @@ index 075e0dfac35..db62754320d 100644
      {"_get_cudnn_sdp_enabled",
       THPModule_userEnabledCuDNNSDP,
       METH_NOARGS,
-@@ -3001,7 +3029,11 @@ Call this whenever a new thread is created in order to propagate values from
+@@ -3085,7 +3113,11 @@ Call this whenever a new thread is created in order to propagate values from
        .value("FLASH_ATTENTION", sdp::SDPBackend::flash_attention)
        .value("EFFICIENT_ATTENTION", sdp::SDPBackend::efficient_attention)
        .value("CUDNN_ATTENTION", sdp::SDPBackend::cudnn_attention)
@@ -9633,18 +9633,20 @@ index 26ebff73457..3c99aabdbd7 100644
      aten.constant_pad_nd.default, schema_info=RuntimeSchemaInfo(1)
  )
 diff --git a/torch/nn/attention/__init__.py b/torch/nn/attention/__init__.py
-index 5b6ca46bfb9..115f0a28284 100644
+index 0666b142643..2109b07ca38 100644
 --- a/torch/nn/attention/__init__.py
 +++ b/torch/nn/attention/__init__.py
-@@ -77,6 +77,11 @@ _backend_names = {
-     "math": "MATH",
-     "overrideable": "OVERRIDEABLE",
- }
+@@ -86,6 +86,13 @@ def _is_sdp_priority_order_active() -> bool:
+     return _sdpa_kernel_uses_priority.get()
+ 
+ 
 +# PPU modification: the flex flash attention backend enum/binding only exists in
 +# PPU builds (C++ side guarded by USE_PPU); gate on the build-time flag
 +# torch.version.ppu (not a runtime env check) so it tracks the C++ guard.
 +if torch.version.ppu is not None:
 +    _backend_names["flex_flash_attention"] = "FLEX_FLASH_ATTENTION"
- 
- 
++
++
  def _backend_from_string(name: str):
+     return getattr(SDPBackend, name)
+ 

@@ -1,4 +1,4 @@
-# PyTorch-for-SAIL 2.14.1 runtime environment on SAIL SDK v2.2.2
+# PyTorch-for-SAIL 2.15.0 runtime environment on SAIL SDK v2.2.2
 
 ARG BASE_IMAGE=pkg.flytiger-eco.com/docker_release/ppu:sdk2.2.2-cuda13.0-ubuntu24-py312-20261210
 FROM ${BASE_IMAGE}
@@ -9,18 +9,22 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG ALIYUN_PIP_INDEX=https://mirrors.ustc.edu.cn/pypi/simple/
 ARG SAIL_PIP_INDEX=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple
 
+# NOTE: the index has no 2.15.0 torch release yet; torch/torchvision keep the
+# last published 2.14.1 wheels as placeholders, and the 2.15.0 wheel built from
+# this tree must be force-reinstalled over them.
 ARG SAIL_PACKAGES="\
     triton==3.8.0+v0.1.0.ppu2.2.0 \
     torch==2.14.1+v0.1.0.ppu2.2.2 \
     torchvision==0.29.1+v0.1.0.ppu2.2.2"
 
-ARG NCCL_VERSION=2.2.3
+ARG NCCL_VERSION=2.30.4
+ARG NCCL_SDK_VERSION=2.3.0
 ARG NCCL_OS=ubuntu2404
-ARG NCCL_TARBALL=nccl-2.27.3-v13_${NCCL_OS}_sdk-v${NCCL_VERSION}.tar.gz
-ARG NCCL_URL=https://pkg.flytiger-eco.com/artifactory/generic-local/NCCL/v${NCCL_VERSION}/${NCCL_TARBALL}
+ARG NCCL_TARBALL=nccl-${NCCL_VERSION}-v13_${NCCL_OS}_sdk-v${NCCL_SDK_VERSION}.tar.gz
+ARG NCCL_URL=https://pkg.flytiger-eco.com/artifactory/generic-local/NCCL/v${NCCL_SDK_VERSION}/${NCCL_TARBALL}
 
 LABEL org.opencontainers.image.title="PyTorch-for-SAIL SDK v2.2.2 runtime" \
-      org.opencontainers.image.description="PyTorch-for-SAIL 2.14.1 with triton and NCCL ${NCCL_VERSION}"
+      org.opencontainers.image.description="PyTorch-for-SAIL 2.15.0 with triton and NCCL ${NCCL_VERSION}"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_BREAK_SYSTEM_PACKAGES=1 \

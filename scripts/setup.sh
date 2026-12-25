@@ -9,7 +9,7 @@ PATCH_DIR="$REPO_ROOT/patches"
 # Assemble in the original pytorch/ checkout unless WORK explicitly selects another parent directory.
 WORK="${WORK:-$REPO_ROOT}"
 UPSTREAM_URL="${UPSTREAM_URL:-https://github.com/t-head/pytorch-for-sail.git}"
-UPSTREAM_BRANCH="${UPSTREAM_BRANCH:-v2.14.1}"
+UPSTREAM_BRANCH="${UPSTREAM_BRANCH:-v2.15.0}"
 # Default to the gitlink pinned by the deployment repo (submodule "pytorch").
 # Set FOLLOW_UPSTREAM=1 to track the latest branch tip instead of the pin.
 FOLLOW_UPSTREAM="${FOLLOW_UPSTREAM:-0}"

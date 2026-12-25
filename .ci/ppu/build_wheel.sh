@@ -28,7 +28,7 @@ export PYTORCH_DIR="${PYTORCH_DIR:-$COMPAT_ROOT/pytorch}"
 cd "$PYTORCH_DIR"
 export PIP_BREAK_SYSTEM_PACKAGES=1
 
-export NCCL_URL="${NCCL_URL:-https://pkg.flytiger-eco.com/artifactory/generic-local/NCCL/v2.2.3/nccl-2.27.3-v13_ubuntu2404_sdk-v2.2.3.tar.gz}"
+export NCCL_URL="${NCCL_URL:-https://pkg.flytiger-eco.com/artifactory/generic-local/NCCL/v2.3.0/nccl-2.30.4-v13_ubuntu2404_sdk-v2.3.0.tar.gz}"
 NCCL_TARBALL="/tmp/$(basename "$NCCL_URL")"
 echo "[build_wheel] Downloading NCCL: $NCCL_URL"
 curl -fSL --retry 3 -o "$NCCL_TARBALL" "$NCCL_URL"
@@ -54,7 +54,7 @@ export USE_FLASH_ATTENTION=1 USE_FLEX_FLASH_ATTENTION=0 USE_ELEMENTWISE_OPT=0
 export BUILD_TEST=1 MAX_JOBS="${MAX_JOBS:-128}"
 export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-8.0a;8.9}"
 export TORCH_BUILD_DIR="${TORCH_BUILD_DIR:-build}"
-export PYTORCH_BUILD_VERSION=2.14.1 PYTORCH_BUILD_NUMBER=0
+export PYTORCH_BUILD_VERSION=2.15.0 PYTORCH_BUILD_NUMBER=0
 
 unset TORCH_COMPAT_DERIVED_DIR PYTORCH_SAIL_ARCH PYTHONPATH
 export TORCH_COMPAT_INPLACE=1

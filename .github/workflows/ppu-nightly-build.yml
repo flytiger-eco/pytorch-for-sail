@@ -49,7 +49,7 @@ on:
         description: 'Upload version/directory prefix; wheel version is unchanged'
         required: false
         type: string
-        default: '2.14.1'
+        default: '2.15.0'
       package_edition:
         description: 'Artifactory edition; default oe'
         required: false
@@ -98,7 +98,7 @@ jobs:
       torch_versions: ${{ inputs.torch_versions || '[""]' }}
       sdk_versions: ${{ inputs.sdk_versions || '["2.2.2"]' }}
       branch: ${{ inputs.branch || '' }}
-      package_version: ${{ inputs.package_version || '2.14.1' }}
+      package_version: ${{ inputs.package_version || '2.15.0' }}
       package_edition: ${{ inputs.package_edition || 'oe' }}
       package_type: ${{ inputs.package_type || 'pypi' }}
       build_command: |

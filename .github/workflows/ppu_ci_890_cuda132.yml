@@ -3,7 +3,7 @@ name: ppu-ci-890-cuda132
 on:
   pull_request:
     branches:
-      - 'v2.14.1'
+      - 'v2.15.0'
     paths:
       - 'patches/**'
       - 'scripts/**'
@@ -13,7 +13,7 @@ on:
       - '.github/workflows/_ppu_build.yml'
   push:
     branches:
-      - 'v2.14.1'
+      - 'v2.15.0'
     paths:
       - 'patches/**'
       - 'scripts/**'
@@ -164,7 +164,7 @@ jobs:
       - name: Prepare PyTorch test sources
         shell: bash
         run: |
-          git clone --single-branch -b v2.14.1 \
+          git clone --single-branch -b v2.15.0 \
             https://github.com/t-head/pytorch-for-sail.git pytorch
 
       - name: "890P (1 PPU) CUDA smoke tests"
@@ -298,7 +298,7 @@ jobs:
       - name: Prepare PyTorch test sources
         shell: bash
         run: |
-          git clone --single-branch -b v2.14.1 \
+          git clone --single-branch -b v2.15.0 \
             https://github.com/t-head/pytorch-for-sail.git pytorch
 
       - name: "890P (1 PPU) CUDA inductor performance tests"

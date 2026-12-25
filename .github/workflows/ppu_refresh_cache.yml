@@ -23,7 +23,7 @@ on:
         default: false
   push:
     branches:
-      - 'v2.14.1'
+      - 'v2.15.0'
     paths:
       - '.github/workflows/ppu_refresh_cache.yml'
       - '.github/workflows/_ppu_build.yml'

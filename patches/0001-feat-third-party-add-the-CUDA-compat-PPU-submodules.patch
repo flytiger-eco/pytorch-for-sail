@@ -1,8 +1,8 @@
 diff --git a/.gitmodules b/.gitmodules
-index dc8de815fd5..f5d8866b73f 100644
+index d91322fe7e9..3883f9eea46 100644
 --- a/.gitmodules
 +++ b/.gitmodules
-@@ -147,6 +147,11 @@
+@@ -144,6 +144,11 @@
  [submodule "third_party/mslk"]
  	path = third_party/mslk
  	url = https://github.com/meta-pytorch/MSLK.git
@@ -14,7 +14,7 @@ index dc8de815fd5..f5d8866b73f 100644
  [submodule "third_party/xformers-for-sail"]
      ignore = dirty
      path = third_party/xformers-for-sail
-@@ -162,3 +167,13 @@
+@@ -159,3 +164,13 @@
      path = third_party/cmake-hgcc
      url = https://github.com/t-head/cmake-hgcc.git
      branch = main

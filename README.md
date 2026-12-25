@@ -1,4 +1,4 @@
-# PyTorch 2.14.1 CUDA-Compatible Build
+# PyTorch 2.15.0 CUDA-Compatible Build
 
 PyTorch built against CUDA-compatible PPU headers instead of a SAIL runtime: pinned sources plus compatibility patches and the PPU NCCL wrapper, compiled in a PPU SDK container. The build reports CUDA 13.0 and runs through the standard `torch.cuda` API.
 
@@ -13,7 +13,7 @@ For a fresh checkout only; skip if the repository and patches are already in pla
 ```bash
 set -euo pipefail
 
-git clone --single-branch -b v2.14.1 \
+git clone --single-branch -b v2.15.0 \
   https://github.com/flytiger-eco/pytorch-for-sail.git pytorch-cuda-compat
 cd pytorch-cuda-compat
 export COMPAT_ROOT="$PWD"
@@ -128,7 +128,7 @@ export USE_FLASH_ATTENTION=1 USE_FLEX_FLASH_ATTENTION=0 USE_ELEMENTWISE_OPT=0
 export BUILD_TEST=1 MAX_JOBS="${MAX_JOBS:-128}"
 export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-8.0a;8.9}"
 export TORCH_BUILD_DIR="${TORCH_BUILD_DIR:-build}"
-export PYTORCH_BUILD_VERSION=2.14.1 PYTORCH_BUILD_NUMBER=0
+export PYTORCH_BUILD_VERSION=2.15.0 PYTORCH_BUILD_NUMBER=0
 
 unset TORCH_COMPAT_DERIVED_DIR PYTORCH_SAIL_ARCH PYTHONPATH
 export TORCH_COMPAT_INPLACE=1
@@ -155,7 +155,7 @@ python3 -m pip install -e . -v --no-build-isolation --no-deps \
   -C "build-dir=$TORCH_BUILD_DIR" 2>&1 | tee "$BUILD_LOG"
 ```
 
-Success: zero exit status and `Successfully installed torch-2.14.1`.
+Success: zero exit status and `Successfully installed torch-2.15.0`.
 
 ### 4.2 Build a Distributable Wheel (Optional)
 
@@ -179,7 +179,7 @@ set -eo pipefail
 python3 -m pip check
 cd /tmp
 unset PYTHONPATH
-python3 -c "import torch; print(torch.__version__); assert torch.__version__ == '2.14.1'; assert torch.cuda._is_compiled(), 'torch was not built with CUDA support'"
+python3 -c "import torch; print(torch.__version__); assert torch.__version__ == '2.15.0'; assert torch.cuda._is_compiled(), 'torch was not built with CUDA support'"
 ```
 
 If the automatic source conversion fails or its inputs change, start from a fresh checkout. Do not run `tools.sailify`, update/reset converted submodules, or delete the conversion receipt. Only environment-related failures are safe to retry.

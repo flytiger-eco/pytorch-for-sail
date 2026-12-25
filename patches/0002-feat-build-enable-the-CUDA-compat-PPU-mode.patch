@@ -1,8 +1,8 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 7c4e9a047b7..2b279b49cd3 100644
+index b5c052d3328..f0fa6680075 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -485,12 +485,37 @@ if(USE_PPU)
+@@ -604,12 +604,37 @@ if(USE_PPU)
      set(TORCH_CUTLASS_ROOT "${PROJECT_SOURCE_DIR}/third_party/actlize")
      set(TORCH_XFORMERS_ROOT "${PROJECT_SOURCE_DIR}/third_party/xformers-for-sail")
    else()
@@ -52,7 +52,6 @@ index 2d3717bb743..c107be358b7 100644
 +++ b/cmake/flex_flash_attention.cmake
 @@ -1,15 +1,178 @@
  # Copyright (c) 2022-2026, T-HEAD (SHANGHAI) SEMICONDUCTOR CO., LTD.
-+# Copyright (c) 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd.
 -# Flex flash attention (FA3) SDPA backend integration stub.
 -#
 -# The full flex-flash-attention submodule and its build path live in the
@@ -61,6 +60,7 @@ index 2d3717bb743..c107be358b7 100644
 -# See the CUDA-compat tree's cmake/flex_flash_attention.cmake for the real
 -# implementation.
 -option(USE_FLEX_FLASH_ATTENTION "Whether to build flex attention backend" ON)
++# Copyright (c) 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd.
 +# PPU modification (included from caffe2/CMakeLists.txt only under USE_PPU)
 +# Note [Flex Flash Attention SDPA backend integration]
 +# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
