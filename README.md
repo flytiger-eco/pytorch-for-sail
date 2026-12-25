@@ -91,9 +91,20 @@ python3 -m pip check
 
 ### 3.2 NCCL
 
-The image already ships `/usr/local/pccl/nccl_wrapper`; no download needed.
+The SDK 2.2.2 image ships `/usr/local/pccl` with the NCCL 2.27.3 wrapper. The 2.15.0 build is validated with NCCL 2.30.4, so replace the bundled copy in every new container. Take the Ubuntu 24.04 / x86_64 / SDK 2.2.2 / CUDA 13.0 package from the [NCCL download page](https://www.flytiger-eco.com/download?businessType=NCCL), or use the direct link below and verify its checksum:
 
-If missing, take the Ubuntu 24.04 / x86_64 / SDK 2.2.2 / CUDA 13.0 package from the [NCCL download page](https://www.flytiger-eco.com/download?businessType=NCCL).
+```bash
+set -eo pipefail
+export NCCL_PACKAGE_URL="${NCCL_PACKAGE_URL:-https://pkg.flytiger-eco.com/artifactory/generic-local/NCCL/v2.3.0/nccl-2.30.4-v13_ubuntu2404_sdk-v2.3.0.tar.gz}"
+export NCCL_PACKAGE_SHA256="${NCCL_PACKAGE_SHA256:-7a19f31f627dc4633c87ac9364f07def105bcbdf82ed9af867a5e505c5bcb384}"
+NCCL_TARBALL="/tmp/$(basename "$NCCL_PACKAGE_URL")"
+curl -fL --retry 3 --retry-delay 2 -o "$NCCL_TARBALL" "$NCCL_PACKAGE_URL"
+echo "$NCCL_PACKAGE_SHA256  $NCCL_TARBALL" | sha256sum -c -
+tar -zxf "$NCCL_TARBALL" -C /usr/local
+rm -f "$NCCL_TARBALL"
+```
+
+Extraction into `/usr/local` updates `/usr/local/pccl` to 2.3.0 and points the wrapper at `libnccl.so.2.30.4`; after the build, `torch.cuda.nccl.version()` reports `(2, 30, 4)`.
 
 ### 3.3 Environment Variables
 
