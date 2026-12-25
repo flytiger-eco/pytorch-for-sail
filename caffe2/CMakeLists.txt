@@ -576,8 +576,11 @@ if(USE_PPU)
   endif()
   if(USE_MEM_EFF_ATTENTION)
     set_source_files_properties(${PPU_MEM_EFF_ATTENTION_CUDA_SOURCES} PROPERTIES COMPILE_FLAGS "--use_fast_math")
-    message(STATUS "PPU_MEM_EFF_ATTENTION_CUDA_SOURCES: ${PPU_MEM_EFF_ATTENTION_CUDA_SOURCES}")
+    # CUTLASS3 mem_eff_attention TUs instantiate PPU0010/PPU0015 MMA and AIU
+    # copy atoms, so they need the same PPU flags as the FA kernels.
+    set_source_files_properties(${PPU_MEM_EFF_KERNEL_CU_SOURCES} PROPERTIES COMPILE_FLAGS ${PPU_OPTION})
   endif()
+  message(STATUS "PPU_MEM_EFF_ATTENTION_CUDA_SOURCES: ${PPU_MEM_EFF_ATTENTION_CUDA_SOURCES}")
 endif()
 
 if(USE_CUDA)
