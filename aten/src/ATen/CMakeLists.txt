@@ -169,6 +169,14 @@ if(USE_PPU)
 endif()
 file(GLOB native_cuda_cpp CONFIGURE_DEPENDS "native/cuda/*.cpp")
 if(USE_PPU)
+  # PPU0015 (sm89) bf16 grouped GEMM eager fast path: the device object is built
+  # by hgcc from PPUGroupedMM.cu (see the hgcc block below). That source includes
+  # actlize headers under include/ppu/, which only exist in actlize v0.8.0; this
+  # tree pins actlize v1.0.0, where they sit flat under include/. Keep the path
+  # off until the kernel is ported. When off, the host wrapper is compiled as its
+  # stub (try_grouped_mm_bf16 always returns false -> native routing). The
+  # stub define is applied in caffe2/CMakeLists.txt, where torch_cuda is created.
+  option(USE_PPU_GROUPED_MM "Build the PPU0015 (sm89) ACTLIZE bf16 grouped GEMM eager fast path" OFF)
   # Host admission wrapper for the hgcc-compiled grouped GEMM device object.
   # The .cu in this dir is deliberately NOT globbed (hgcc custom command below).
   file(GLOB ppu_grouped_mm_cuda_cpp CONFIGURE_DEPENDS "native/cuda/ppu_opt_grouped_mm_kernels/*.cpp")
@@ -425,11 +433,28 @@ if(USE_MEM_EFF_ATTENTION)
     file(GLOB mem_eff_attention_cuda_kernels_cu "native/transformers/cuda/mem_eff_attention/kernels/*.cu")
   endif()
 
+  if(USE_PPU)
+    # PPU actlize 1.0.0: the 47 generated cutlass*_{f16,bf16,f32}_*.cu kernel TUs
+    # need the CUTLASS 2.x TensorOp warp API removed from third_party/cutlass
+    # v1.0.0. On PPU they are replaced by the cutlass3/ kernels below.
+    message(STATUS "PPU actlize 1.0.0: disabling cutlass mem_eff_attention kernel TUs")
+    set(mem_eff_attention_cuda_kernels_cu "")
+  endif()
+
+  # PPU CUTLASS 3-style mem_eff_attention kernels (cutlass3/).
+  if(USE_PPU)
+    file(GLOB ppu_mem_eff_cutlass3_cu CONFIGURE_DEPENDS
+      "native/transformers/cuda/mem_eff_attention/cutlass3/*.cu")
+    list(APPEND PPU_MEM_EFF_KERNEL_CU_SOURCES ${ppu_mem_eff_cutlass3_cu})
+    message(STATUS "PPU mem_eff_attention cutlass3 sources: ${ppu_mem_eff_cutlass3_cu}")
+  endif()
+
   list(APPEND native_transformers_cuda_cu ${mem_eff_attention_cuda_cu})
   list(APPEND native_transformers_cuda_cu ${mem_eff_attention_cuda_kernels_cu})
+  list(APPEND native_transformers_cuda_cu ${PPU_MEM_EFF_KERNEL_CU_SOURCES})
   list(APPEND native_transformers_cuda_cpp ${mem_eff_attention_cuda_cpp})
   list(APPEND MEM_EFF_ATTENTION_CUDA_SOURCES ${native_transformers_cuda_cu} ${mem_eff_attention_cuda_cu} ${mem_eff_attention_cuda_kernels_cu})
-  list(APPEND PPU_MEM_EFF_ATTENTION_CUDA_SOURCES ${mem_eff_attention_cuda_cu} ${mem_eff_attention_cuda_kernels_cu})
+  list(APPEND PPU_MEM_EFF_ATTENTION_CUDA_SOURCES ${mem_eff_attention_cuda_cu} ${mem_eff_attention_cuda_kernels_cu} ${PPU_MEM_EFF_KERNEL_CU_SOURCES})
   list(APPEND ATen_ATTENTION_KERNEL_SRCS ${mem_eff_attention_cuda_kernels_cu})
 endif()
 
@@ -449,7 +474,9 @@ endif()
 # (the nvcc wrapper cannot compile include/ppu headers against the hggc
 # runtime). Recipe mirrors third_party/flash-attention/csrc/actlize/cmake/
 # PPUToolchain.cmake; the resulting object is linked into torch_cuda.
-if(USE_PPU)
+# Skipped unless USE_PPU_GROUPED_MM is ON: the headers it needs are absent from
+# the actlize v1.0.0 pinned in this tree (see the option above).
+if(USE_PPU AND USE_PPU_GROUPED_MM)
   set(PPU_SDK_ROOT "/usr/local/PPU_SDK" CACHE PATH "PPU SDK root")
   set(_ppu_cutlass_root "${PROJECT_SOURCE_DIR}/third_party/cutlass")
   find_package(Git REQUIRED)
@@ -1219,4 +1246,5 @@ set(ATen_HIP_DEPENDENCY_LIBS ${ATen_HIP_DEPENDENCY_LIBS} PARENT_SCOPE)
 set(FLASH_ATTENTION_CUDA_SOURCES ${FLASH_ATTENTION_CUDA_SOURCES} PARENT_SCOPE)
 set(MEM_EFF_ATTENTION_CUDA_SOURCES ${MEM_EFF_ATTENTION_CUDA_SOURCES} PARENT_SCOPE)
 set(PPU_MEM_EFF_ATTENTION_CUDA_SOURCES ${PPU_MEM_EFF_ATTENTION_CUDA_SOURCES} PARENT_SCOPE)
+set(PPU_MEM_EFF_KERNEL_CU_SOURCES ${PPU_MEM_EFF_KERNEL_CU_SOURCES} PARENT_SCOPE)
 set(ATen_ATTENTION_KERNEL_SRCS ${ATen_ATTENTION_KERNEL_SRCS} PARENT_SCOPE)
