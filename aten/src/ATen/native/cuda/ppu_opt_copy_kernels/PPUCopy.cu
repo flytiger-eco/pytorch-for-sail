@@ -8,7 +8,9 @@
 #include <c10/cuda/CUDAStream.h>
 #include <c10/util/BFloat16.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <limits>
 
 namespace at::native {
 namespace {
@@ -194,7 +196,7 @@ bool try_ppu_uint8_copy(TensorIteratorBase& iter) {
 bool try_ppu_fp32_to_bf16_striped(TensorIteratorBase& iter) {
   const auto numel = iter.numel();
   if (numel < kBf16CopyMinElements || !iter.is_contiguous() ||
-      iter.device(0) != iter.device(1) || !iter.can_use_32bit_indexing()) {
+      iter.device(0) != iter.device(1)) {
     return false;
   }
   const auto* src = static_cast<const float*>(iter.data_ptr(1));
@@ -209,10 +211,27 @@ bool try_ppu_fp32_to_bf16_striped(TensorIteratorBase& iter) {
   if (!supported_arch) {
     return false;
   }
-  const auto blocks = (numel + kBf16CopyBlockElements - 1) / kBf16CopyBlockElements;
-  ppu_fp32_to_bf16_striped_kernel<<<blocks, kBf16CopyThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
-      src, dst, static_cast<uint32_t>(numel));
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  constexpr int64_t max_chunk_elements =
+      (std::numeric_limits<int32_t>::max() - 1) / sizeof(float) + 1;
+  static_assert(max_chunk_elements % kBf16CopyBlockElements == 0);
+  int64_t chunk_elements = numel;
+  if (chunk_elements > max_chunk_elements) {
+    do {
+      chunk_elements = 1 + (chunk_elements - 1) / 2;
+    } while (chunk_elements > max_chunk_elements);
+    // Keep every chunk start aligned and leave a partial block only at the end.
+    chunk_elements = ((chunk_elements + kBf16CopyBlockElements - 1) /
+        kBf16CopyBlockElements) * kBf16CopyBlockElements;
+  }
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  for (int64_t offset = 0; offset < numel;) {
+    const auto count = std::min(chunk_elements, numel - offset);
+    const auto blocks = (count + kBf16CopyBlockElements - 1) / kBf16CopyBlockElements;
+    ppu_fp32_to_bf16_striped_kernel<<<blocks, kBf16CopyThreads, 0, stream>>>(
+        src + offset, dst + offset, static_cast<uint32_t>(count));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    offset += count;
+  }
   return true;
 }
 

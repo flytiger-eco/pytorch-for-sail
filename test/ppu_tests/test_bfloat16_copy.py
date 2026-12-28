@@ -1,6 +1,7 @@
 import torch
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
+    largeTensorTest,
     onlyCUDA,
 )
 from torch.testing._internal.common_utils import parametrize, run_tests, TestCase
@@ -83,6 +84,49 @@ class TestBFloat16Copy(TestCase):
         self.assertEqual(actual, expected, atol=0, rtol=0)
         zeros = expected == 0
         self.assertEqual(actual[zeros].signbit(), expected[zeros].signbit())
+        self.assertEqual(dst_storage[:dst_offset], torch.full_like(dst_storage[:dst_offset], -17))
+        self.assertEqual(dst_storage[-8:], torch.full_like(dst_storage[-8:], -17))
+
+    @onlyCUDA
+    @largeTensorTest("4GB")
+    @parametrize(
+        "case",
+        ("below_limit", "at_limit", "one_element_tail", "misaligned_src", "misaligned_dst"),
+    )
+    def test_large_fp32_to_bf16_copy(self, device, case):
+        if not getattr(torch.version, "ppu", None):
+            self.skipTest("requires a PPU build")
+        prop = torch.cuda.get_device_properties(device)
+        if (prop.major, prop.minor) not in ((8, 9), (9, 0)):
+            self.skipTest("requires PPU 890 or 900")
+        activity = torch.profiler.ProfilerActivity.CUDA
+        if activity not in torch.profiler.supported_activities():
+            self.skipTest("requires CUDA kernel tracing")
+
+        limit = 2**29
+        n = limit + {"below_limit": -1, "at_limit": 0}.get(case, 1)
+        src_offset = int(case == "misaligned_src")
+        dst_offset = int(case == "misaligned_dst")
+        src = torch.full((n + src_offset,), 3.75, device=device, dtype=torch.float32)[src_offset:]
+        dst_storage = torch.full((n + dst_offset + 8,), -17, device=device, dtype=torch.bfloat16)
+        dst = dst_storage[dst_offset : dst_offset + n]
+        positions = (0, n // 2 - 8, limit // 2 + 1024 - 8, n - 16)
+        for i, start in enumerate(positions):
+            src[start : start + 16].copy_(torch.linspace(-i - 0.3, i + 0.5, 16, device=device))
+        torch.cuda.synchronize(device)
+
+        with torch.profiler.profile(activities=[activity]) as profile:
+            dst.copy_(src)
+            torch.cuda.synchronize(device)
+        names = [event.name for event in profile.events()]
+        fallback = src_offset or dst_offset
+        self.assertEqual(sum("ppu_fp32_to_bf16_striped_kernel" in name for name in names),
+                         0 if fallback else 1 + int(n > limit))
+        self.assertEqual(sum("bfloat16_copy_kernel_cuda" in name for name in names),
+                         2 if fallback else 0)
+        for start in positions:
+            expected = src[start : start + 16].cpu().to(torch.bfloat16)
+            self.assertEqual(dst[start : start + 16].cpu().view(torch.int16), expected.view(torch.int16))
         self.assertEqual(dst_storage[:dst_offset], torch.full_like(dst_storage[:dst_offset], -17))
         self.assertEqual(dst_storage[-8:], torch.full_like(dst_storage[-8:], -17))
 
