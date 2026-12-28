@@ -24,7 +24,7 @@
 // build_grouped_gemm stays disabled so bmm_nested_cuda uses its per-tensor
 // mm_out fallback.
 #if !defined(USE_ROCM) && !defined(_WIN32) && defined(CUDA_VERSION) && \
-    !defined(USE_PPU)
+    CUDA_VERSION > 12000 && !defined(USE_PPU)
 #define build_grouped_gemm
 #endif
 

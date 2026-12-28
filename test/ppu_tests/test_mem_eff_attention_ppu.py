@@ -24,6 +24,7 @@ The tests set SDPA_BACKEND_MEM_EFFI_CE / PPU_SDPA_BACKEND_MEM_EFFI_CE=1 so the
 PPU SDPA dispatch uses the cutlass3 origin entry points on 810E.
 """
 
+import contextlib
 import itertools
 import math
 import os
@@ -52,6 +53,28 @@ HEAD_DIMS = (32, 64, 96, 128)
 # the next one (16/16/32/64/128) and the kernels bound-check columns at runtime.
 F32_HEAD_DIMS = (4, 8, 12, 16, 24, 32, 40, 64, 96, 112, 128)
 EXT_HEAD_DIMS = (16, 160, 192, 224, 256)
+
+# Reading the varlen metadata (cu_seqlens / seqlen_k) back to the host is a
+# synchronous copy on every call, so the kernel validates its content only
+# when this variable is set; the host-side checks always run.
+VALIDATE_VARLEN_ENV = "PYTORCH_PPU_MEM_EFF_VALIDATE_VARLEN"
+
+
+@contextlib.contextmanager
+def _env_override(name, value):
+    """Set `name` to `value` (None removes it) for the duration of the block."""
+    saved = os.environ.get(name)
+    if value is None:
+        os.environ.pop(name, None)
+    else:
+        os.environ[name] = value
+    try:
+        yield
+    finally:
+        if saved is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = saved
 
 
 def _make_mask(m, n, mask_type, device, window=None):
@@ -1327,60 +1350,80 @@ class TestMemEffCutlass3Features(unittest.TestCase):
         k = torch.randn(1, sum(lens_k), h, d, device=DEVICE, dtype=dtype)
         v = torch.randn(1, sum(lens_k), h, d, device=DEVICE, dtype=dtype)
 
-        # max_seqlen_q must be positive, cover every segment and not exceed
-        # the total number of query tokens.
-        for mq in (0, -1, max_q - 1, sum(lens_q) + 1):
+        # max_seqlen_q must be positive and must not exceed the total number
+        # of query tokens; these checks only need tensor shapes and always
+        # run. Covering every segment needs the offsets on the host, so that
+        # check only runs with the validation variable set.
+        for mq in (0, -1, sum(lens_q) + 1):
             with self.subTest(max_q=mq):
                 with self.assertRaisesRegex(RuntimeError, "max_seqlen_q"):
                     _run_forward(q, k, v, None, cu_q, cu_k, mq, max_k, 0,
                                  scale)
         # Same contract for max_seqlen_k against the K/V buffer.
-        for mk in (0, -1, max_k - 1, sum(lens_k) + 1):
+        for mk in (0, -1, sum(lens_k) + 1):
             with self.subTest(max_k=mk):
                 with self.assertRaisesRegex(RuntimeError, "max_seqlen_k"):
                     _run_forward(q, k, v, None, cu_q, cu_k, max_q, mk, 0,
                                  scale)
+        # Without the validation variable a maximum below the largest segment
+        # is accepted, like the legacy backend.
+        with _env_override(VALIDATE_VARLEN_ENV, None):
+            _run_forward(q, k, v, None, cu_q, cu_k, max_q - 1, max_k, 0,
+                         scale)
 
-        # The offsets must describe exactly the Q/K buffers.
         cu_q_short = torch.tensor([0, 9, 21, 26], dtype=torch.int32,
                                   device=DEVICE)
-        with self.assertRaisesRegex(RuntimeError, "cu_seqlens_q must end"):
-            _run_forward(q, k, v, None, cu_q_short, cu_k, max_q, max_k, 0,
-                         scale)
         cu_k_long = torch.tensor([0, 13, 32, 40], dtype=torch.int32,
                                  device=DEVICE)
-        with self.assertRaisesRegex(RuntimeError, "cu_seqlens_k must end"):
-            _run_forward(q, k, v, None, cu_q, cu_k_long, max_q, max_k, 0,
-                         scale)
         cu_q_unsorted = torch.tensor([0, 9, 5, 31], dtype=torch.int32,
                                      device=DEVICE)
-        with self.assertRaisesRegex(RuntimeError, "non-decreasing"):
-            _run_forward(q, k, v, None, cu_q_unsorted, cu_k, max_q, max_k, 0,
-                         scale)
-
-        # seqlen_k narrows the effective K length, so a max_seqlen_k that
-        # covers the clamped lengths stays valid even below the K span.
-        sk = torch.tensor([2, 1, 1], dtype=torch.int32, device=DEVICE)
         out, lse, seed_t, offset_t, _, _ = _run_forward(
-            q, k, v, None, cu_q, cu_k, max_q, 3, 0, scale, seqlen_k=sk)
-        torch.cuda.synchronize()
-
-        # The backward pass validates the same metadata.
+            q, k, v, None, cu_q, cu_k, max_q, max_k, 0, scale)
         grad_out = torch.randn_like(out)
+        # The backward pass always rejects a non-positive maximum.
         for mq, mk, pattern in (
                 (0, max_k, "max_seqlen_q"),
-                (max_q - 1, max_k, "max_seqlen_q"),
-                (max_q, 0, "max_seqlen_k"),
-                (max_q, max_k - 1, "max_seqlen_k")):
+                (max_q, 0, "max_seqlen_k")):
             with self.subTest(bwd=(mq, mk)):
                 with self.assertRaisesRegex(RuntimeError, pattern):
                     _run_backward(
                         grad_out, q, k, v, None, out, lse, seed_t, offset_t,
                         cu_q, cu_k, mq, mk, 0, scale)
-        with self.assertRaisesRegex(RuntimeError, "cu_seqlens_q must end"):
-            _run_backward(
-                grad_out, q, k, v, None, out, lse, seed_t, offset_t,
-                cu_q_short, cu_k, max_q, max_k, 0, scale)
+        with _env_override(VALIDATE_VARLEN_ENV, "1"):
+            for mq, mk, pattern in (
+                    (max_q - 1, max_k, "max_seqlen_q"),
+                    (max_q, max_k - 1, "max_seqlen_k")):
+                with self.subTest(fwd=(mq, mk)):
+                    with self.assertRaisesRegex(RuntimeError, pattern):
+                        _run_forward(q, k, v, None, cu_q, cu_k, mq, mk, 0,
+                                     scale)
+            # The offsets must describe exactly the Q/K buffers.
+            for cu_q_bad, cu_k_bad, pattern in (
+                    (cu_q_short, cu_k, "cu_seqlens_q must end"),
+                    (cu_q, cu_k_long, "cu_seqlens_k must end"),
+                    (cu_q_unsorted, cu_k, "non-decreasing")):
+                with self.subTest(fwd_offsets=pattern):
+                    with self.assertRaisesRegex(RuntimeError, pattern):
+                        _run_forward(q, k, v, None, cu_q_bad, cu_k_bad,
+                                     max_q, max_k, 0, scale)
+            # seqlen_k narrows the effective K length, so a max_seqlen_k that
+            # covers the clamped lengths stays valid even below the K span.
+            sk = torch.tensor([2, 1, 1], dtype=torch.int32, device=DEVICE)
+            _run_forward(q, k, v, None, cu_q, cu_k, max_q, 3, 0, scale,
+                         seqlen_k=sk)
+            # The same checks run on the backward pass.
+            for mq, mk, pattern in (
+                    (max_q - 1, max_k, "max_seqlen_q"),
+                    (max_q, max_k - 1, "max_seqlen_k")):
+                with self.subTest(bwd=(mq, mk)):
+                    with self.assertRaisesRegex(RuntimeError, pattern):
+                        _run_backward(
+                            grad_out, q, k, v, None, out, lse, seed_t, offset_t,
+                            cu_q, cu_k, mq, mk, 0, scale)
+            with self.assertRaisesRegex(RuntimeError, "cu_seqlens_q must end"):
+                _run_backward(
+                    grad_out, q, k, v, None, out, lse, seed_t, offset_t,
+                    cu_q_short, cu_k, max_q, max_k, 0, scale)
 
     def test_invalid_bias_validation(self):
         b, h, m, n, d = 1, 2, 17, 33, 64
