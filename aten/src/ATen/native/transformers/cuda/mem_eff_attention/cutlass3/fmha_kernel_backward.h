@@ -401,7 +401,10 @@ CUTLASS_DEVICE void fmha_bwd_dq_device(FmhaBwdParams const& params, char* smem_r
       tQr_dQ, thread_idx, tiled_mma, dq_base, params.dq_strideM,
       row_base, seqlen_q, params.head_dim, params.softmax_scale);
 #else
+  // No kernel body is compiled for this __HGGC_ARCH__ and the host launchers
+  // report success: trap instead of returning with the gradients unwritten.
   (void)params; (void)smem_raw;
+  __trap();
 #endif
 }
 
@@ -806,7 +809,10 @@ CUTLASS_DEVICE void fmha_bwd_dkv_device(FmhaBwdParams const& params, char* smem_
       tdVrdV, thread_idx, tiled_mma, dv_base, params.dv_strideM,
       row_base_k, seqlen_k, params.head_dim_v, 1.f);
 #else
+  // No kernel body is compiled for this __HGGC_ARCH__ and the host launchers
+  // report success: trap instead of returning with the gradients unwritten.
   (void)params; (void)smem_raw;
+  __trap();
 #endif
 }
 

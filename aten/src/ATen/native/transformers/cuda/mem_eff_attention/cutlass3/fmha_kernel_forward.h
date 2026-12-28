@@ -555,6 +555,11 @@ CUTLASS_DEVICE void fmha_fwd_device(FmhaFwdParams const& params, char* smem_raw)
       }
     }
   }
+#else
+  // No kernel body is compiled for this __HGGC_ARCH__ and the host launchers
+  // report success: trap instead of returning with the output unwritten.
+  (void)smem_raw;
+  __trap();
 #endif
 }
 

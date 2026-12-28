@@ -9,6 +9,8 @@
 #pragma once
 
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <mutex>
 
@@ -105,8 +107,12 @@ void check_cutlass3_same_device(
 // allocation. A maximum smaller than the largest segment leaves output rows
 // unwritten (and a non-positive one drops the launch entirely), so validate
 // the offsets against the reported maxima before allocating or launching.
-// Stream capture cannot read GPU data back, so only the host-side bounds are
-// enforced while a graph is being captured.
+// Reading the offsets back to the host is a synchronous copy on every call,
+// which stalls the stream on the varlen hot path, so the content checks are
+// opt-in through PYTORCH_PPU_MEM_EFF_VALIDATE_VARLEN=1: by default only the
+// host-side checks run and malformed offsets are not rejected, as in the
+// legacy backend. Stream capture cannot read GPU data back either, so a
+// capture always stops after the host-side checks.
 void check_cutlass3_varlen_metadata(
     const at::Tensor& cu_seqlens_q,
     const at::Tensor& cu_seqlens_k,
@@ -130,6 +136,11 @@ void check_cutlass3_varlen_metadata(
       ") exceeds the total number of key/value tokens (", num_k_tokens, ")");
   if (at::cuda::currentStreamCaptureStatus() !=
       at::cuda::CaptureStatus::None) {
+    return;
+  }
+  const char* validate = std::getenv("PYTORCH_PPU_MEM_EFF_VALIDATE_VARLEN");
+  if (validate == nullptr || validate[0] == '\0' ||
+      std::strcmp(validate, "0") == 0) {
     return;
   }
   auto cu_q = cu_seqlens_q.cpu();
