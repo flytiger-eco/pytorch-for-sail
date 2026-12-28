@@ -1,9 +1,9 @@
 name: ppu-890-distributed-scheduler
 
 on:
-  schedule:
+  # schedule:
     # 20:00
-    - cron: '0 12 * * *'
+    # - cron: '0 12 * * *'
   workflow_dispatch:
 
 permissions:

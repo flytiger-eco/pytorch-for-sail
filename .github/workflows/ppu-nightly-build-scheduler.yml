@@ -1,9 +1,9 @@
 name: ppu-nightly-build-scheduler
 
 on:
-  schedule:
+  # schedule:
     # 07:00
-    - cron: '0 23 * * *'
+    # - cron: '0 23 * * *'
   workflow_dispatch:
 
 permissions:

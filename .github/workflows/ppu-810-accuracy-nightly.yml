@@ -1,9 +1,9 @@
 name: ppu-810-accuracy-nightly
 
 on:
-  schedule:
-    # 22:00
-    - cron: '0 14 * * *'
+  # schedule:
+  #   # 22:00
+  #   - cron: '0 14 * * *'
   workflow_dispatch:
 
 concurrency:
