@@ -26,6 +26,17 @@ DISABLE_OPT = "PYTORCH_DISABLE_PPU_CAT_OPT"
 INPUT_DTYPES = [torch.bfloat16, torch.float16, torch.float32]
 
 
+def cat_fast_path_disabled():
+    if os.environ.get(DISABLE_OPT, "0") == "1":
+        return True
+    settings = torch._C._accelerator_getAllocatorSettings()
+    for option in reversed("".join(settings.split()).split(",")):
+        key, _, value = option.partition(":")
+        if key in ("pinned_use_cuda_host_register", "pinned_use_hip_host_register"):
+            return value == "True"
+    return False
+
+
 def strided_view(shape, strides, device, dtype):
     count = 1 + sum((s - 1) * st for s, st in zip(shape, strides))
     storage = torch.arange(count, dtype=torch.float32, device=device)
@@ -134,8 +145,8 @@ class TestCatStridedRow(TestCase):
     def test_graph_capture_fallback(self, device):
         if not getattr(torch.version, "ppu", None):
             self.skipTest("requires a USE_PPU build")
-        if os.environ.get(DISABLE_OPT, "0") == "1":
-            self.skipTest("fast path disabled via " + DISABLE_OPT)
+        if cat_fast_path_disabled():
+            self.skipTest("requires the cat fast path enabled in eager mode")
         prop = torch.cuda.get_device_properties(device)
         if (prop.major, prop.minor) not in ((8, 9), (9, 0)):
             self.skipTest("requires PPU 890/900")
@@ -180,8 +191,7 @@ class TestCatStridedRow(TestCase):
         self.assertEqual(result, expected, atol=0, rtol=0)
 
     @onlyCUDA
-    @parametrize("host_register", [False, True])
-    def test_pinned_oom_fallback(self, device, host_register):
+    def test_pinned_oom_fallback(self, device):
         if not getattr(torch.version, "ppu", None):
             self.skipTest("requires a USE_PPU build")
         prop = torch.cuda.get_device_properties(device)
@@ -195,9 +205,7 @@ class TestCatStridedRow(TestCase):
         cc = os.environ.get("CC", "cc")
         if shutil.which(cc) is None:
             self.skipTest("requires a C compiler for the fault-injection shim")
-        # RLIMIT_MEMLOCK does not constrain the PPU driver's pinned
-        # allocations, so inject cudaErrorMemoryAllocation straight into
-        # cudaHostAlloc / cudaHostRegister through an LD_PRELOAD shim.
+        # RLIMIT_MEMLOCK does not constrain PPU pinned allocations.
         shim_src = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "fail_pinned_alloc.c"
         )
@@ -231,9 +239,7 @@ print("CONTROL_FASTPATH_PASS")
             inject_script = common + r'''
 import ctypes, os
 shim = ctypes.CDLL(os.environ["PPU_SHIM_PATH"])
-counter = (shim.ppu_cuda_register_fails
-           if os.environ["PPU_TEST_HOST_REGISTER"] == "1"
-           else shim.ppu_cuda_alloc_fails)
+counter = shim.ppu_cuda_alloc_fails
 counter.restype = ctypes.c_long
 # Prove the injection is effective before trusting the fallback: a fresh
 # small pinned allocation must fail, otherwise this test passes vacuously.
@@ -261,12 +267,10 @@ print("PINNED_OOM_FALLBACK_PASS")
 '''
             env = os.environ.copy()
             env.pop(DISABLE_OPT, None)  # opt ON: the fallback must absorb the failure
-            # Isolate both parametrizations from any inherited allocator config
-            # so they cannot collapse onto the same allocation branch.
-            env["PYTORCH_CUDA_ALLOC_CONF"] = (
-                "pinned_use_cuda_host_register:" + ("True" if host_register else "False")
-            )
-            env["PPU_TEST_HOST_REGISTER"] = "1" if host_register else "0"
+            for key in (
+                "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_ALLOC_CONF"
+            ):
+                env.pop(key, None)
             env["PPU_SHIM_PATH"] = shim
             preload = env.get("LD_PRELOAD")
             env["LD_PRELOAD"] = shim + (":" + preload if preload else "")
@@ -297,7 +301,8 @@ print("PINNED_OOM_FALLBACK_PASS")
 
     @onlyCUDA
     @parametrize("disabled", [False, True])
-    def test_routing(self, device, disabled):
+    @parametrize("host_register", [False, True])
+    def test_routing(self, device, disabled, host_register):
         if not getattr(torch.version, "ppu", None):
             self.skipTest("requires a USE_PPU build")
         prop = torch.cuda.get_device_properties(device)
@@ -326,6 +331,8 @@ def run(inputs, dim, expected_fast, out=None, kernel=None):
             # Distinguish the vector and generic row kernels: a prefix-only
             # check cannot tell a missed alignment gate from a correct one.
             assert any("ppu_cat_row_" + kernel in n for n in names), names
+    elif kernel is not None:
+        assert any("CatArrayBatchedCopy" in n for n in names), names
 expected = EXPECTED_FAST
 def strided(shape, strides, dtype):
     n = 1 + sum((s - 1) * st for s, st in zip(shape, strides))
@@ -369,9 +376,10 @@ big = torch.arange(64 * 448, dtype=torch.float32, device="cuda").to(torch.bfloat
 run([big.as_strided([64, 128], [200, 1]), big[64 * 128:64 * 224].view(64, 96)], -1, False,
     out=big[64 * 224:].view(64, 224))  # out aliases input storage
 print("ROUTING_PASS")
-'''.replace("EXPECTED_FAST", repr(not disabled))
+'''.replace("EXPECTED_FAST", repr(not (disabled or host_register)))
         env = os.environ.copy()
         env[DISABLE_OPT] = "1" if disabled else "0"
+        env["PYTORCH_CUDA_ALLOC_CONF"] = f"pinned_use_cuda_host_register:{host_register}"
         index = torch.device(device).index
         if index is None:
             index = torch.cuda.current_device()

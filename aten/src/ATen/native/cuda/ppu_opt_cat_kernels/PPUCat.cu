@@ -7,7 +7,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/CUDAGraphsUtils.cuh>
 #include <ATen/native/Resize.h>
-#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAAllocatorConfig.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/util/env.h>
 
@@ -193,6 +193,11 @@ bool try_launch_cat_opt(
     }
   }
   if (all_contiguous) {
+    return false;
+  }
+  // The host-register allocator can leak its buffer if registration fails.
+  if (c10::cuda::CUDACachingAllocator::CUDAAllocatorConfig::
+          pinned_use_cuda_host_register()) {
     return false;
   }
   const auto* prop = at::cuda::getCurrentDeviceProperties();
