@@ -84,15 +84,17 @@ __global__ void ppu_cat_row_vector_kernel(
       output + row * out_width_bytes + col_offset + vec * kVecBytes) = value;
 }
 
-__global__ void ppu_cat_row_vector_folded_index_kernel(
+__device__ __forceinline__ void cat_row_vector_folded_index_copy(
     const int64_t* __restrict__ metadata,
     char* __restrict__ output,
     int64_t out_width_bytes,
-    uint32_t rows) {
-  const int64_t* info = metadata + kHeaderFields + blockIdx.y * kInputFields;
+    uint32_t rows,
+    uint32_t input_idx,
+    uint32_t input_block) {
+  const int64_t* info = metadata + kHeaderFields + input_idx * kInputFields;
   const auto* input = reinterpret_cast<const char*>(info[0]);
   const auto vectors_per_row = static_cast<uint32_t>(info[2] / kVecBytes);
-  const uint32_t flat = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t flat = input_block * blockDim.x + threadIdx.x;
   if (flat >= rows * vectors_per_row) {
     return;
   }
@@ -107,6 +109,27 @@ __global__ void ppu_cat_row_vector_folded_index_kernel(
       *reinterpret_cast<const Vec16*>(input + src_offset + vec_offset);
   *reinterpret_cast<Vec16*>(
       output + row * out_width_bytes + info[1] + vec_offset) = value;
+}
+
+__global__ void ppu_cat_row_vector_folded_index_kernel(
+    const int64_t* __restrict__ metadata,
+    char* __restrict__ output,
+    int64_t out_width_bytes,
+    uint32_t rows) {
+  cat_row_vector_folded_index_copy(
+      metadata, output, out_width_bytes, rows, blockIdx.y, blockIdx.x);
+}
+
+__global__ void ppu_cat_row_vector_folded_index_compact_kernel(
+    const int64_t* __restrict__ metadata,
+    char* __restrict__ output,
+    int64_t out_width_bytes,
+    uint32_t rows,
+    uint32_t first_input_blocks) {
+  const uint32_t input_idx = blockIdx.x >= first_input_blocks;
+  const uint32_t input_block = blockIdx.x - input_idx * first_input_blocks;
+  cat_row_vector_folded_index_copy(
+      metadata, output, out_width_bytes, rows, input_idx, input_block);
 }
 
 // Generic kernel: misaligned row starts and non-vector-multiple widths.
@@ -297,6 +320,7 @@ bool try_launch_cat_opt(
   int64_t col_offset = 0;
   int64_t max_chunks = 0;
   int64_t max_chunks_per_row = 0;
+  int64_t first_chunks_per_row = 0;
   int64_t sum_chunks_per_row = 0;
   int64_t n_nonempty = 0;
   bool all_simple_rows = true;
@@ -353,6 +377,9 @@ bool try_launch_cat_opt(
     const int64_t chunks_per_row = (width_bytes + kVecBytes - 1) / kVecBytes;
     max_chunks = std::max(max_chunks, rows * chunks_per_row);
     max_chunks_per_row = std::max(max_chunks_per_row, chunks_per_row);
+    if (n_nonempty == 0) {
+      first_chunks_per_row = chunks_per_row;
+    }
     sum_chunks_per_row += chunks_per_row;
     ++n_nonempty;
   }
@@ -371,6 +398,23 @@ bool try_launch_cat_opt(
   if (num_blocks > prop->maxGridSize[0] ||
       n_nonempty > prop->maxGridSize[1]) {
     return false;
+  }
+
+  const bool folded_index =
+      all_simple_rows && max_chunks <= std::numeric_limits<uint32_t>::max();
+  int64_t first_input_blocks = 0;
+  int64_t compact_blocks = 0;
+  if (folded_index && n_nonempty == 2 &&
+      sum_chunks_per_row < 2 * max_chunks_per_row) {
+    first_input_blocks = (rows * first_chunks_per_row + kThreads - 1) / kThreads;
+    const int64_t second_input_blocks =
+        (rows * (sum_chunks_per_row - first_chunks_per_row) + kThreads - 1) /
+        kThreads;
+    const int64_t total_input_blocks = first_input_blocks + second_input_blocks;
+    if (first_input_blocks != second_input_blocks &&
+        total_input_blocks <= prop->maxGridSize[0]) {
+      compact_blocks = total_input_blocks;
+    }
   }
 
   // Metadata allocations are best-effort: if they fail (e.g. device OOM with
@@ -403,7 +447,15 @@ bool try_launch_cat_opt(
                   static_cast<unsigned>(n_nonempty));
   const auto stream = at::cuda::getCurrentCUDAStream(out.get_device());
   auto* output = reinterpret_cast<char*>(out.mutable_data_ptr());
-  if (all_simple_rows && max_chunks <= std::numeric_limits<uint32_t>::max()) {
+  if (compact_blocks != 0) {
+    ppu_cat_row_vector_folded_index_compact_kernel<<<
+        static_cast<unsigned>(compact_blocks), kThreads, 0, stream>>>(
+        device_metadata,
+        output,
+        out_width_bytes,
+        static_cast<uint32_t>(rows),
+        static_cast<uint32_t>(first_input_blocks));
+  } else if (folded_index) {
     ppu_cat_row_vector_folded_index_kernel<<<grid, kThreads, 0, stream>>>(
         device_metadata, output, out_width_bytes, static_cast<uint32_t>(rows));
   } else if (all_aligned) {

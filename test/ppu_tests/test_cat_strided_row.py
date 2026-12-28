@@ -68,6 +68,7 @@ class TestCatStridedRow(TestCase):
         a = strided_view(shape, [1536, 17, 256, 1], device, dtype)
         b = strided_view([32, 1, 6, 64], [576, 3, 0, 1], device, dtype)
         self.check_cat([a, b], -1)
+        self.check_cat([b[:-1], a[:-1]], -1)
         padded = strided_view(shape, [1552, 17, 256, 1], device, dtype)
         self.check_cat([padded, b], -1)
         outer_broadcast = strided_view(shape, [0, 17, 256, 1], device, dtype)
@@ -349,11 +350,14 @@ def strided(shape, strides, dtype):
 for dtype in (torch.bfloat16, torch.float16, torch.float32):
     a = strided([1024, 128], [256, 1], dtype)
     b = strided([1024, 64], [0, 1], dtype)
-    run([a, b], -1, expected, kernel="vector_folded_index_kernel")
-    shape = [32, 1, 6, 128]
-    inner_broadcast = strided([32, 1, 6, 64], [576, 3, 0, 1], dtype)
+    run([a, b], -1, expected, kernel="vector_folded_index_compact_kernel")
+    run([a, a], -1, expected, kernel="vector_folded_index_kernel")
+    run([a, b, b], -1, expected, kernel="vector_folded_index_kernel")
+    run([a[:2], b[:2]], -1, expected, kernel="vector_folded_index_kernel")  # one block each
+    shape = [31, 1, 6, 128]
+    inner_broadcast = strided([31, 1, 6, 64], [576, 3, 0, 1], dtype)
     folded = strided(shape, [1536, 17, 256, 1], dtype)
-    run([folded, inner_broadcast], -1, expected, kernel="vector_folded_index_kernel")
+    run([inner_broadcast, folded], -1, expected, kernel="vector_folded_index_compact_kernel")
     padded = strided(shape, [1552, 17, 256, 1], dtype)
     run([padded, inner_broadcast], -1, expected, kernel="vector_kernel")
     outer_broadcast = strided(shape, [0, 17, 256, 1], dtype)
