@@ -61,10 +61,19 @@ class TestCatStridedRow(TestCase):
             c = strided_view([1024, 128], [192, 1], device, dtype)
             d = strided_view([1024, 128], [128, 1], device, dtype)
             self.check_cat([c, d], -1)
-            # 4D with size-1 leading dims and broadcast (trace pattern 1).
-            e = strided_view([512, 1, 8, 128], [1024, 1024, 256, 1], device, dtype)
-            f = strided_view([512, 1, 8, 64], [64, 64, 0, 1], device, dtype)
-            self.check_cat([e, f], -1)
+
+    @parametrize("dtype", INPUT_DTYPES)
+    def test_multidim_row_indexing(self, device, dtype):
+        shape = [32, 1, 6, 128]
+        a = strided_view(shape, [1536, 17, 256, 1], device, dtype)
+        b = strided_view([32, 1, 6, 64], [576, 3, 0, 1], device, dtype)
+        self.check_cat([a, b], -1)
+        padded = strided_view(shape, [1552, 17, 256, 1], device, dtype)
+        self.check_cat([padded, b], -1)
+        outer_broadcast = strided_view(shape, [0, 17, 256, 1], device, dtype)
+        self.check_cat([outer_broadcast, b], -1)
+        fully_broadcast = strided_view(shape, [0, 17, 0, 1], device, dtype)
+        self.check_cat([fully_broadcast, b], -1)
 
     def test_misaligned_and_odd_width(self, device):
         for dtype in INPUT_DTYPES:
@@ -340,7 +349,15 @@ def strided(shape, strides, dtype):
 for dtype in (torch.bfloat16, torch.float16, torch.float32):
     a = strided([1024, 128], [256, 1], dtype)
     b = strided([1024, 64], [0, 1], dtype)
-    run([a, b], -1, expected, kernel="vector")      # strided + broadcast
+    run([a, b], -1, expected, kernel="vector_folded_index_kernel")
+    shape = [32, 1, 6, 128]
+    inner_broadcast = strided([32, 1, 6, 64], [576, 3, 0, 1], dtype)
+    folded = strided(shape, [1536, 17, 256, 1], dtype)
+    run([folded, inner_broadcast], -1, expected, kernel="vector_folded_index_kernel")
+    padded = strided(shape, [1552, 17, 256, 1], dtype)
+    run([padded, inner_broadcast], -1, expected, kernel="vector_kernel")
+    outer_broadcast = strided(shape, [0, 17, 256, 1], dtype)
+    run([outer_broadcast, inner_broadcast], -1, expected, kernel="vector_kernel")
     run([a, strided([1024, 33], [0, 1], dtype)], -1, expected, kernel="generic")
     run([a, b.contiguous()], -1, expected, kernel="vector")  # mixed contig/strided
     run([a.contiguous(), b.contiguous()], -1, False)  # all contiguous -> native

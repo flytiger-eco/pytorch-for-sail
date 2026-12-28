@@ -27,12 +27,10 @@ namespace at::native::ppu_cat_opt {
 constexpr int kThreads = 128;
 constexpr int kMaxLeadingDims = 8;
 constexpr int kVecBytes = 16;
-// Metadata layout (int64): [n_leading, sizes[kMaxLeadingDims],
-// then per input: ptr, col_offset_bytes, width_bytes, strides_bytes[kMaxLeadingDims]].
-// All offsets/strides are in bytes: the kernels are pure byte copies and
-// therefore dtype-agnostic.
+// Per input: ptr, column offset, width, leading byte strides, row divisor, row byte stride.
 constexpr int kHeaderFields = 1 + kMaxLeadingDims;
-constexpr int kInputFields = 3 + kMaxLeadingDims;
+constexpr int kSimpleRowFields = 3 + kMaxLeadingDims;
+constexpr int kInputFields = kSimpleRowFields + 2;
 
 struct alignas(16) Vec16 {
   char data[kVecBytes];
@@ -84,6 +82,31 @@ __global__ void ppu_cat_row_vector_kernel(
       *reinterpret_cast<const Vec16*>(input + src_offset + vec * kVecBytes);
   *reinterpret_cast<Vec16*>(
       output + row * out_width_bytes + col_offset + vec * kVecBytes) = value;
+}
+
+__global__ void ppu_cat_row_vector_folded_index_kernel(
+    const int64_t* __restrict__ metadata,
+    char* __restrict__ output,
+    int64_t out_width_bytes,
+    uint32_t rows) {
+  const int64_t* info = metadata + kHeaderFields + blockIdx.y * kInputFields;
+  const auto* input = reinterpret_cast<const char*>(info[0]);
+  const auto vectors_per_row = static_cast<uint32_t>(info[2] / kVecBytes);
+  const uint32_t flat = blockIdx.x * blockDim.x + threadIdx.x;
+  if (flat >= rows * vectors_per_row) {
+    return;
+  }
+  const uint32_t row = flat / vectors_per_row;
+  const uint32_t vec = flat - row * vectors_per_row;
+  const auto divisor = static_cast<uint32_t>(info[kSimpleRowFields]);
+  const uint32_t src_row = divisor == 1 ? row : row / divisor;
+  const int64_t src_offset =
+      static_cast<int64_t>(src_row) * info[kSimpleRowFields + 1];
+  const int64_t vec_offset = static_cast<int64_t>(vec) * kVecBytes;
+  const Vec16 value =
+      *reinterpret_cast<const Vec16*>(input + src_offset + vec_offset);
+  *reinterpret_cast<Vec16*>(
+      output + row * out_width_bytes + info[1] + vec_offset) = value;
 }
 
 // Generic kernel: misaligned row starts and non-vector-multiple widths.
@@ -163,6 +186,37 @@ bool cat_dtype_supported_by_native(at::ScalarType t) {
     default:
       return false;
   }
+}
+
+struct SimpleRow {
+  int64_t divisor;
+  int64_t stride;
+};
+
+static SimpleRow simplify_cat_row(const Tensor& tensor, int64_t n_leading) {
+  int64_t divisor = 1;
+  int64_t stride = 0;
+  int64_t distinct_rows = 1;
+  // An inner broadcast suffix divides the row index before the linear step.
+  for (int64_t d = n_leading - 1; d >= 0; --d) {
+    const int64_t size = tensor.size(d);
+    if (size == 1) {
+      continue;
+    }
+    const int64_t dim_stride = tensor.stride(d);
+    if (stride == 0) {
+      if (dim_stride == 0) {
+        divisor *= size;
+        continue;
+      }
+      stride = dim_stride;
+    } else if (stride > std::numeric_limits<int64_t>::max() / distinct_rows ||
+               dim_stride != stride * distinct_rows) {
+      return {0, 0};
+    }
+    distinct_rows *= size;
+  }
+  return {stride == 0 ? 1 : divisor, stride};
 }
 
 bool try_launch_cat_opt(
@@ -245,6 +299,7 @@ bool try_launch_cat_opt(
   int64_t max_chunks_per_row = 0;
   int64_t sum_chunks_per_row = 0;
   int64_t n_nonempty = 0;
+  bool all_simple_rows = true;
   for (const auto& ref : tensors) {
     const auto& tensor = ref.get();
     if (tensor.scalar_type() != dtype || tensor.layout() != at::kStrided ||
@@ -288,6 +343,12 @@ bool try_launch_cat_opt(
     for (int64_t d = 0; d < kMaxLeadingDims; ++d) {
       metadata.push_back(d < n_leading ? tensor.stride(d) * elem_size : 0);
     }
+    const SimpleRow simple = all_aligned && all_simple_rows
+        ? simplify_cat_row(tensor, n_leading)
+        : SimpleRow{0, 0};
+    all_simple_rows &= simple.divisor != 0;
+    metadata.push_back(simple.divisor);
+    metadata.push_back(simple.stride * elem_size);
     col_offset += width_bytes;
     const int64_t chunks_per_row = (width_bytes + kVecBytes - 1) / kVecBytes;
     max_chunks = std::max(max_chunks, rows * chunks_per_row);
@@ -342,7 +403,10 @@ bool try_launch_cat_opt(
                   static_cast<unsigned>(n_nonempty));
   const auto stream = at::cuda::getCurrentCUDAStream(out.get_device());
   auto* output = reinterpret_cast<char*>(out.mutable_data_ptr());
-  if (all_aligned) {
+  if (all_simple_rows && max_chunks <= std::numeric_limits<uint32_t>::max()) {
+    ppu_cat_row_vector_folded_index_kernel<<<grid, kThreads, 0, stream>>>(
+        device_metadata, output, out_width_bytes, static_cast<uint32_t>(rows));
+  } else if (all_aligned) {
     ppu_cat_row_vector_kernel<<<grid, kThreads, 0, stream>>>(
         device_metadata, output, out_width_bytes, rows);
   } else {
