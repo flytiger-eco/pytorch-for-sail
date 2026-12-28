@@ -221,6 +221,11 @@ void float8_copy_kernel_cuda(TensorIteratorBase &iter) {
 // kernels for equivalent bit lengths
 void direct_copy_kernel_cuda(TensorIteratorBase &iter) {
   ScalarType dtype = iter.dtype(0);
+#if defined(USE_PPU)
+  if (dtype == kByte && iter.dtype(1) == kByte && try_ppu_uint8_copy(iter)) {
+    return;
+  }
+#endif
   if (isQIntType(dtype)) {
     AT_DISPATCH_QINT_TYPES(dtype, "copy_", [&] {
       gpu_kernel(iter, [] GPU_LAMBDA(scalar_t x) { return x; });
