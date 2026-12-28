@@ -26,6 +26,8 @@ inductor_fallback_ops: dict[str, dict[str, list[str]]] = {
     "aten._cudnn_rnn.default": {},
     "aten._dyn_quant_matmul_4bit.default": {},
     "aten._dyn_quant_pack_4bit_weight.default": {},
+    # 2.11 has no "since" support in gen_aoti_c_shim.py nor TORCH_VERSION_2_13_0, so
+    # seqlen_k is part of the single (unversioned) signature of this op.
     "aten._efficient_attention_backward.default": {},
     "aten._efficient_attention_forward.default": {},
     "aten._efficientzerotensor.default": {},

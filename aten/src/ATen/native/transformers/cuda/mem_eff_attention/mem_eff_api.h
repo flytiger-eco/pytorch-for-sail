@@ -105,7 +105,9 @@ mem_efficient_attention_backward_cutlass_origin(
     const std::optional<double> scale,
     std::optional<int64_t> num_splits_key,
     const std::optional<int64_t> window_size,
-    const bool shared_storage_dqdkdv);
+    const bool shared_storage_dqdkdv,
+    // (Mode 1MHK only) [b]: per-batch effective key lengths
+    const std::optional<at::Tensor>& seqlen_k);
 
 }   //namespace native
 }   //namespace at
