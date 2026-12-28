@@ -26,8 +26,8 @@ class TestBFloat16Copy(TestCase):
         if not getattr(torch.version, "ppu", None):
             self.skipTest("requires a PPU build")
         prop = torch.cuda.get_device_properties(device)
-        if (prop.major, prop.minor) != (9, 0):
-            self.skipTest("requires PPU 900")
+        if (prop.major, prop.minor) not in ((8, 9), (9, 0)):
+            self.skipTest("requires PPU 890 or 900")
         if torch.profiler.ProfilerActivity.CUDA not in torch.profiler.supported_activities():
             self.skipTest("requires CUDA kernel tracing")
 
