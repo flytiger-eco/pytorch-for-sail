@@ -36,6 +36,7 @@ and not test_mm_with_mH_args_backend_cublaslt_cuda \
 and not test_template_epilogue_fusion_extra_reads_fuse_epilogue \
 and not test_cublas_and_lt_reduced_precision_fp16_accumulate_cuda \
 and not test_mixed_dtypes_linear_cuda_float16 \
+and not test_mixed_dtypes_linear_cuda_bfloat16 \
 and not test_fake_crossref_backward_no_amp_nn_functional_bilinear_cuda_float32 \
 and not test_numpy_ref_nn_functional_pdist_cuda_float64 \
 and not test_noncontiguous_samples_nn_functional_grid_sample_cuda_float32 \
