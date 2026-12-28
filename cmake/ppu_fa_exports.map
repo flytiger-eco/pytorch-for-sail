@@ -1,0 +1,9 @@
+{
+  global:
+    _ZN13pytorch_flash7mha_fwd*;
+    _ZN13pytorch_flash7mha_bwd*;
+    _ZN13pytorch_flash14mha_varlen_fwd*;
+    _ZN13pytorch_flash14mha_varlen_bwd*;
+  local:
+    *;
+};
