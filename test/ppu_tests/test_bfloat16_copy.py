@@ -11,7 +11,7 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_utils import parametrize, run_tests, TestCase
 
 
-PPU_COPY_OPT_ENABLED = os.environ.get("PYTORCH_ENABLE_PPU_ELEMENTWISE_OPT") == "1"
+PPU_COPY_OPT_ENABLED = os.environ.get("PYTORCH_DISABLE_PPU_COPY_OPT") != "1"
 
 
 def _copy_and_get_kernel_names(dst, src, device):
@@ -169,21 +169,20 @@ class TestUint8Copy(TestCase):
             "vec4_misaligned_src",
             "vec4_misaligned_dst",
             "vec4_below_threshold",
-            "tiled",
-            "tiled_misaligned_src",
-            "tiled_misaligned_dst",
-            "tiled_incomplete_tile",
+            "different_inner_axes",
+            "different_inner_axes_large",
         ),
     )
     def test_uint8_strided_copy(self, device, case):
         if not getattr(torch.version, "ppu", None):
             self.skipTest("requires a PPU build")
-        if torch.cuda.get_device_capability(device) != (9, 0):
-            self.skipTest("requires PPU 900")
+        if torch.cuda.get_device_capability(device) not in ((8, 9), (9, 0)):
+            self.skipTest("requires PPU 890 or 900")
 
-        if case.startswith("tiled"):
-            a = 45 if case == "tiled_incomplete_tile" else 44
-            shape = (a, 101, 32, 4, 4)
+        if case.startswith("different_inner_axes"):
+            a = 56
+            b = 288 if case == "different_inner_axes_large" else 96
+            shape = (a, b, 32, 4, 4)
             src_strides = (128, 512 * a, 1, 32, 128 * a)
         else:
             if case == "vec4_multiword":
@@ -215,24 +214,17 @@ class TestUint8Copy(TestCase):
 
         names = _copy_and_get_kernel_names(dst, src, device)
         if names is not None:
-            kernels = {
-                "vec4": "ppu_uint8_copy_vec4_kernel",
-                "tiled": "ppu_uint8_copy_tiled_reorder_kernel",
-                "native": "direct_copy_kernel_cuda",
-            }
-            route = "native"
-            if PPU_COPY_OPT_ENABLED:
-                route = {
-                    "vec4": "vec4",
-                    "vec4_multiword": "vec4",
-                    "tiled": "tiled",
-                }.get(case, "native")
-            for key, kernel in kernels.items():
-                self.assertEqual(
-                    sum(kernel in name for name in names),
-                    int(key == route),
-                    msg=str(names),
-                )
+            fast = PPU_COPY_OPT_ENABLED and case in ("vec4", "vec4_multiword")
+            self.assertEqual(
+                sum("ppu_uint8_copy_vec4_kernel" in name for name in names),
+                int(fast),
+                msg=str(names),
+            )
+            self.assertEqual(
+                sum("direct_copy_kernel_cuda" in name for name in names),
+                int(not fast),
+                msg=str(names),
+            )
 
         self.assertEqual(dst.cpu(), expected, atol=0, rtol=0)
         prefix = dst_storage[:dst_offset]
