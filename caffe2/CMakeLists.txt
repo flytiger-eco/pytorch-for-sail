@@ -558,6 +558,19 @@ if(USE_PPU)
   list(REMOVE_ITEM PPU_FA_KERNELS ${PPU_HDIM224_KERNELS})
   set_source_files_properties(${PPU_FA_KERNELS} PROPERTIES COMPILE_FLAGS ${PPU_OPTION})
   set_source_files_properties(${PPU_MEM_EFF_ATTENTION_CUDA_SOURCES} PROPERTIES COMPILE_FLAGS "--use_fast_math")
+  if(USE_MEM_EFF_ATTENTION)
+    # CUTLASS3 mem_eff_attention TUs instantiate PPU0010/PPU0015 MMA and AIU
+    # copy atoms, so they need the same PPU flags as the FA kernels.
+    set_source_files_properties(${PPU_MEM_EFF_KERNEL_CU_SOURCES} PROPERTIES COMPILE_FLAGS ${PPU_OPTION})
+  endif()
+  if(NOT USE_PPU_GROUPED_MM)
+    # No hgcc device object for the grouped GEMM fast path: build its host
+    # wrapper as the stub (try_grouped_mm_bf16 returns false). Source file
+    # properties only apply to torch_cuda here, not from aten/src/ATen.
+    set_source_files_properties(
+        ${TORCH_ROOT}/aten/src/ATen/native/cuda/ppu_opt_grouped_mm_kernels/PPUGroupedMM.cpp
+        PROPERTIES COMPILE_DEFINITIONS PPU_GROUPED_MM_NO_DEVICE)
+  endif()
   message(STATUS "PPU_MEM_EFF_ATTENTION_CUDA_SOURCES: ${PPU_MEM_EFF_ATTENTION_CUDA_SOURCES}")
 endif()
 

@@ -6,7 +6,9 @@
 
 #include <ATen/native/cuda/ppu_opt_grouped_mm_kernels/PPUGroupedMM.h>
 
-#if defined(USE_PPU)
+// PPU_GROUPED_MM_NO_DEVICE is set by CMake when USE_PPU_GROUPED_MM is OFF (no
+// hgcc device object is built, so the launcher symbol is unavailable).
+#if defined(USE_PPU) && !defined(PPU_GROUPED_MM_NO_DEVICE)
 
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/ops/empty.h>
@@ -126,7 +128,7 @@ bool try_grouped_mm_bf16(
 
 } // namespace at::native::ppu_grouped_mm
 
-#else // USE_PPU
+#else // USE_PPU not defined, or the device object is not built
 
 namespace at::native::ppu_grouped_mm {
 bool try_grouped_mm_bf16(const Tensor&, const Tensor&, const Tensor&, Tensor&) {
