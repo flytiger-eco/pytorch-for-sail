@@ -21,6 +21,10 @@
 #include <c10/cuda/CUDAStream.h>
 #include <ATen/cuda/CUDAGraphsUtils.cuh>
 
+#if defined(USE_PPU)
+#include <ATen/native/cuda/ppu_opt_copy_kernels/PPUCopy.h>
+#endif
+
 #if defined(CUDA_VERSION) && CUDA_VERSION >= 13000
 #include <cuda_fp8.h>
 #endif
@@ -50,6 +54,11 @@ void float16_copy_kernel_cuda(TensorIteratorBase &iter) {
 }
 
 void bfloat16_copy_kernel_cuda(TensorIteratorBase &iter) {
+#if defined(USE_PPU)
+    if (try_ppu_fp32_to_bf16_striped(iter)) {
+        return;
+    }
+#endif
     gpu_kernel_nocast(iter, [] GPU_LAMBDA(float value) {
         return static_cast<at::BFloat16>(value);
     });
@@ -212,6 +221,11 @@ void float8_copy_kernel_cuda(TensorIteratorBase &iter) {
 // kernels for equivalent bit lengths
 void direct_copy_kernel_cuda(TensorIteratorBase &iter) {
   ScalarType dtype = iter.dtype(0);
+#if defined(USE_PPU)
+  if (dtype == kByte && iter.dtype(1) == kByte && try_ppu_uint8_copy(iter)) {
+    return;
+  }
+#endif
   if (isQIntType(dtype)) {
     AT_DISPATCH_QINT_TYPES(dtype, "copy_", [&] {
       gpu_kernel(iter, [] GPU_LAMBDA(scalar_t x) { return x; });
