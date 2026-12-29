@@ -11,7 +11,6 @@ namespace at::native {
 
 struct PPUDeviceCapabilities {
   bool available{false};
-  bool is_890{false};
   std::array<int64_t, 3> max_grid_size{0, 0, 0};
 };
 
@@ -32,18 +31,12 @@ inline const PPUDeviceCapabilities& current_ppu_device_capabilities() {
     }
 
     result.available = true;
-    result.is_890 = (prop.major == 8 && prop.minor == 9);
     for (int axis = 0; axis < 3; ++axis) {
       result.max_grid_size[axis] = prop.maxGridSize[axis];
     }
     return result;
   }();
   return capabilities;
-}
-
-inline bool is_890_device() {
-  const auto& capabilities = current_ppu_device_capabilities();
-  return capabilities.available && capabilities.is_890;
 }
 
 // Returns zero when the current device cannot be queried; callers treat that
@@ -74,8 +67,9 @@ inline int64_t ppu_grid_cap(int axis) {
 }
 
 // Whether PPU elementwise kernels were registered when torch_cuda was loaded.
-// registration.cpp enables them only when every visible device is a Zhenwu M890
-// and PYTORCH_ENABLE_PPU_ELEMENTWISE_OPT="1" was set before loading torch_cuda.
+// registration.cpp enables them only when every visible device is sm89
+// (Zhenwu M890) or sm90 and PYTORCH_ENABLE_PPU_ELEMENTWISE_OPT="1" was set
+// before loading torch_cuda.
 bool elementwise_ppu_kernels_registered();
 
 // Follow the load-time registration decision rather than re-reading the

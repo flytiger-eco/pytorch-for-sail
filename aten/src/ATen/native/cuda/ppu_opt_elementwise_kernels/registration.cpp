@@ -5,7 +5,8 @@
 // lengthens the runtime's per-launch lookup. The PPU kernels add tens of
 // thousands of instantiations, so torch_cuda is linked with
 // --wrap=__cudaRegisterFunction and they are dropped here unless every visible
-// device is a Zhenwu M890 and PYTORCH_ENABLE_PPU_ELEMENTWISE_OPT is "1".
+// device is sm89 (Zhenwu M890) or sm90 and PYTORCH_ENABLE_PPU_ELEMENTWISE_OPT
+// is "1".
 // elementwise_ppu_enabled() follows the same decision, so a dropped kernel is
 // never launched.
 
@@ -31,8 +32,12 @@ bool elementwise_ppu_kernels_registered() {
 
     for (int device = 0; device < device_count; ++device) {
       cudaDeviceProp prop{};
-      if (cudaGetDeviceProperties(&prop, device) != cudaSuccess ||
-          prop.major != 8 || prop.minor != 9) {
+      if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
+        return false;
+      }
+      const bool is_890 = (prop.major == 8 && prop.minor == 9);
+      const bool is_900 = (prop.major == 9 && prop.minor == 0);
+      if (!is_890 && !is_900) {
         return false;
       }
     }
