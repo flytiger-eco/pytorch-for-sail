@@ -10,10 +10,21 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 
 namespace at::native {
 namespace {
+
+bool ppu_copy_opt_enabled() {
+  // Share the switch, not the M890-only elementwise registration gate.
+  static const bool enabled = []() {
+    const char* value = std::getenv("PYTORCH_ENABLE_PPU_ELEMENTWISE_OPT");
+    return value != nullptr && std::strcmp(value, "1") == 0;
+  }();
+  return enabled;
+}
 
 constexpr int kBf16CopyThreads = 128;
 constexpr int kBf16CopyStripe = 32;
@@ -121,8 +132,8 @@ __global__ __launch_bounds__(kUint8CopyThreads) void ppu_uint8_copy_tiled_reorde
 } // namespace
 
 bool try_ppu_uint8_copy(TensorIteratorBase& iter) {
-  if (iter.numel() < kUint8CopyMinElements || iter.ndim() < 2 ||
-      iter.ndim() > MAX_DIMS || iter.is_contiguous() ||
+  if (!ppu_copy_opt_enabled() || iter.numel() < kUint8CopyMinElements ||
+      iter.ndim() < 2 || iter.ndim() > MAX_DIMS || iter.is_contiguous() ||
       iter.device(0) != iter.device(1) || !iter.can_use_32bit_indexing()) {
     return false;
   }
@@ -195,8 +206,8 @@ bool try_ppu_uint8_copy(TensorIteratorBase& iter) {
 
 bool try_ppu_fp32_to_bf16_striped(TensorIteratorBase& iter) {
   const auto numel = iter.numel();
-  if (numel < kBf16CopyMinElements || !iter.is_contiguous() ||
-      iter.device(0) != iter.device(1)) {
+  if (!ppu_copy_opt_enabled() || numel < kBf16CopyMinElements ||
+      !iter.is_contiguous() || iter.device(0) != iter.device(1)) {
     return false;
   }
   const auto* src = static_cast<const float*>(iter.data_ptr(1));
