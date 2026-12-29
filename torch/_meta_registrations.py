@@ -6304,7 +6304,9 @@ def meta__efficient_attention_backward(
     bias_requires_grad: bool,
     scale: float | None = None,
     num_splits_key: int | None = None,
+    window_size: int | None = None,
     shared_storage_dqdkdv: bool = False,
+    seqlen_k: Tensor | None = None,
 ):
     if shared_storage_dqdkdv:
         torch._check(
