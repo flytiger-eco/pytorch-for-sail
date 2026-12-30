@@ -20,7 +20,7 @@
 #include <utility>
 
 // This namespace must stay outside the opt-in PPU registration filter.
-namespace at::native::ppu_dynamic_vectorized {
+namespace at::native::ppu_dynamic_vectorized_opt {
 
 constexpr int kThreads = 512;
 constexpr int kPacksPerThread = 2;
@@ -166,6 +166,6 @@ static inline bool try_launch(
   }
 }
 
-} // namespace at::native::ppu_dynamic_vectorized
+} // namespace at::native::ppu_dynamic_vectorized_opt
 
 #endif

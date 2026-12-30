@@ -97,7 +97,7 @@ void gpu_kernel_nocast(TensorIteratorBase& iter, const func_t& f, bool check_cas
   }
 
 #if defined(USE_PPU) && !defined(USE_ROCM)
-  if (ppu_dynamic_vectorized::try_launch(iter, f, check_cast)) {
+  if (ppu_dynamic_vectorized_opt::try_launch(iter, f, check_cast)) {
     return;
   }
 #endif
@@ -134,7 +134,7 @@ void gpu_kernel(TensorIteratorBase& iter, const func_t& f) {
 
 #if defined(USE_PPU) && !defined(USE_ROCM)
   // Keep the full contiguous range rather than partitioning it into 32-bit iterators.
-  if (ppu_dynamic_vectorized::try_launch(iter, f)) {
+  if (ppu_dynamic_vectorized_opt::try_launch(iter, f)) {
     return;
   }
 #endif
