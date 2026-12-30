@@ -208,6 +208,17 @@ def _find_rocm_home() -> str | None:
         logger.warning("No ROCm runtime is found, using ROCM_HOME='%s'", rocm_home)
     return rocm_home
 
+def _find_ppu_home() -> str:
+    """Find the PPU SDK install path."""
+    ppu_home = os.environ.get('PPU_SDK') or os.environ.get('PPU_HOME')
+    if ppu_home is not None:
+        return ppu_home
+    hgcc_path = shutil.which('hgcc')
+    if hgcc_path is not None:
+        return os.path.dirname(os.path.dirname(hgcc_path))
+    raise RuntimeError("Cannot locate the PPU SDK; set PPU_SDK or PPU_HOME, or put hgcc in PATH.")
+
+
 def _find_sycl_home() -> str | None:
     sycl_home = None
     icpx_path = shutil.which('icpx')

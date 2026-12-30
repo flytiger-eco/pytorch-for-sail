@@ -71,14 +71,7 @@ def _set_triton_libdevice_path() -> None:
 def _set_triton_libdevice_path_impl() -> None:
     import torch
 
-    if torch.version.cuda is None:
-        return
-
-    # PPU has no CUDA toolkit libdevice bitcode; pointing TRITON_LIBDEVICE_PATH
-    # at it makes every libdevice call unresolvable on the PPU backend
-    # (__ppu_* undefined symbols). Keep Triton's default libdevice handling.
-
-    if getattr(torch.version, "ppu", None):
+    if torch.version.cuda is None and torch.version.ppu is None:
         return
 
     try:
@@ -87,6 +80,35 @@ def _set_triton_libdevice_path_impl() -> None:
         return
 
     env_path = os.environ.get("TRITON_LIBDEVICE_PATH")
+    if torch.version.ppu is not None:
+        if env_path is not None:
+            knobs.ppu.libdevice_path = env_path
+            return
+        if knobs.ppu.libdevice_path is not None:
+            return
+
+        try:
+            from torch.utils.cpp_extension import _find_ppu_home
+
+            ppu_home = _find_ppu_home()
+        except RuntimeError as error:
+            warnings.warn(f"{error}; using Triton's bundled libdevice", stacklevel=3)
+            return
+
+        libdevice = (
+            Path(ppu_home)
+            / "targets/x86_64-linux/include/hgrt/details/system/clang/13.0.1/include/libppudevice.bc"
+        )
+        if libdevice.is_file():
+            knobs.ppu.libdevice_path = str(libdevice)
+            os.environ["TRITON_LIBDEVICE_PATH"] = str(libdevice)
+        else:
+            warnings.warn(
+                f"PPU libdevice not found at {libdevice}; using Triton's bundled libdevice",
+                stacklevel=3,
+            )
+        return
+
     if env_path is not None:
         knobs.nvidia.libdevice_path = env_path
         return
@@ -196,9 +218,13 @@ def _worker_compile_triton(
     libdevice_path = extra_env.get("TRITON_LIBDEVICE_PATH")
     if libdevice_path:
         try:
+            import torch
             from triton import knobs
 
-            knobs.nvidia.libdevice_path = libdevice_path
+            if torch.version.ppu is not None:
+                knobs.ppu.libdevice_path = libdevice_path
+            else:
+                knobs.nvidia.libdevice_path = libdevice_path
         except ImportError:
             pass
     from torch._inductor import config

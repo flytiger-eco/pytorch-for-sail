@@ -226,19 +226,19 @@ class TestSetTritonLibdevicePath(TestCase):
         """Test eager numerics mode sets libdevice path for CUDA libdevice calls."""
         self._test_libdevice_path_with_compilation()
 
-    @config.patch({"compile_threads": 1, "eager_numerics.use_pytorch_libdevice": False})
+    @config.patch({"compile_threads": 1, "eager_numerics.use_pytorch_libdevice": True})
     def test_libdevice_path_no_subprocess(self):
         """Test libdevice path is set with compile_threads=1 (no subprocess)."""
         self._test_libdevice_path_with_compilation()
 
-    @config.patch("eager_numerics.use_pytorch_libdevice", False)
+    @config.patch("eager_numerics.use_pytorch_libdevice", True)
     def test_libdevice_path_default_threads(self):
         """Test libdevice path is set with default compile_threads (subprocess)."""
         self._test_libdevice_path_with_compilation()
 
     @config.patch(
         {
-            "eager_numerics.use_pytorch_libdevice": False,
+            "eager_numerics.use_pytorch_libdevice": True,
             "eager_numerics.division_rounding": True,
             "emulate_precision_casts": True,
             "compile_threads": 1,
@@ -247,13 +247,22 @@ class TestSetTritonLibdevicePath(TestCase):
     def test_pow_bitwise_precision(self):
         """Test that compiled pow matches eager bitwise with system libdevice."""
         import torch
-        from torch.utils.cpp_extension import CUDA_HOME
 
         if not torch.cuda.is_available():
             self.skipTest("CUDA not available")
-        if CUDA_HOME is None:
-            self.skipTest("CUDA_HOME not set")
-        expected = os.path.join(CUDA_HOME, "nvvm", "libdevice", "libdevice.10.bc")
+        if torch.version.ppu is not None:
+            from torch.utils.cpp_extension import _find_ppu_home
+
+            expected = os.path.join(
+                _find_ppu_home(),
+                "targets/x86_64-linux/include/hgrt/details/system/clang/13.0.1/include/libppudevice.bc",
+            )
+        else:
+            from torch.utils.cpp_extension import CUDA_HOME
+
+            if CUDA_HOME is None:
+                self.skipTest("CUDA_HOME not set")
+            expected = os.path.join(CUDA_HOME, "nvvm", "libdevice", "libdevice.10.bc")
         if not os.path.isfile(expected):
             self.skipTest(f"libdevice not found at {expected}")
 
@@ -270,13 +279,22 @@ class TestSetTritonLibdevicePath(TestCase):
     def test_erf_bitwise_precision_with_emulate_precision_casts(self):
         """Test that erf matches eager bitwise when eager numerics mode is active."""
         import torch
-        from torch.utils.cpp_extension import CUDA_HOME
 
         if not torch.cuda.is_available():
             self.skipTest("CUDA not available")
-        if CUDA_HOME is None:
-            self.skipTest("CUDA_HOME not set")
-        expected = os.path.join(CUDA_HOME, "nvvm", "libdevice", "libdevice.10.bc")
+        if torch.version.ppu is not None:
+            from torch.utils.cpp_extension import _find_ppu_home
+
+            expected = os.path.join(
+                _find_ppu_home(),
+                "targets/x86_64-linux/include/hgrt/details/system/clang/13.0.1/include/libppudevice.bc",
+            )
+        else:
+            from torch.utils.cpp_extension import CUDA_HOME
+
+            if CUDA_HOME is None:
+                self.skipTest("CUDA_HOME not set")
+            expected = os.path.join(CUDA_HOME, "nvvm", "libdevice", "libdevice.10.bc")
         if not os.path.isfile(expected):
             self.skipTest(f"libdevice not found at {expected}")
 
@@ -306,13 +324,17 @@ class TestSetTritonLibdevicePath(TestCase):
 
         if not torch.cuda.is_available():
             self.skipTest("CUDA not available")
-        if "PPU" in torch.cuda.get_device_name(0):
-            self.skipTest("ppu-llc cannot parse IR with emulate_precision_casts=True")
+        if torch.version.ppu is not None:
+            from torch.utils.cpp_extension import _find_ppu_home
 
-        if CUDA_HOME is None:
-            self.skipTest("CUDA_HOME not set")
-
-        expected = os.path.join(CUDA_HOME, "nvvm", "libdevice", "libdevice.10.bc")
+            expected = os.path.join(
+                _find_ppu_home(),
+                "targets/x86_64-linux/include/hgrt/details/system/clang/13.0.1/include/libppudevice.bc",
+            )
+        else:
+            if CUDA_HOME is None:
+                self.skipTest("CUDA_HOME not set")
+            expected = os.path.join(CUDA_HOME, "nvvm", "libdevice", "libdevice.10.bc")
         if not os.path.isfile(expected):
             self.skipTest(f"libdevice not found at {expected}")
 
@@ -327,7 +349,9 @@ class TestSetTritonLibdevicePath(TestCase):
         # Verify libdevice path was set
         from triton import knobs
 
-        if torch._inductor.config.eager_numerics.use_pytorch_libdevice:
+        if torch.version.ppu is not None:
+            self.assertEqual(knobs.ppu.libdevice_path, expected)
+        elif torch._inductor.config.eager_numerics.use_pytorch_libdevice:
             self.assertEqual(knobs.nvidia.libdevice_path, expected)
 
 
