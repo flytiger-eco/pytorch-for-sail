@@ -60,8 +60,9 @@ struct static_unroll<func, end, end> {
 
 template<int arg_index>
 struct vectorized_load_helper {
-  template <typename args_t, typename policy_t>
-  static __device__ void apply(policy_t &self, args_t *args, int idx, int block_work_size) {
+  template <typename args_t, typename policy_t, typename index_t>
+  static __device__ void apply(
+      policy_t& self, args_t* args, index_t idx, int block_work_size) {
     using arg_t = std::tuple_element_t<arg_index, args_t>;
     // `data` hold the data_ptr for tensors [output, input0, input1, ...], so we
     // need a +1 offset to get the input
@@ -322,12 +323,13 @@ using unroll = unroll_base<
     elems_per_thread,
     num_outputs>;
 
-template <int vec_size, typename data_t, int elems_per_thread>  // vec_size: number of scalars, can be 1, 2, or 4.
+template <int vec_size, typename data_t, int elems_per_thread, int block_threads = num_threads()>
 struct vectorized {
 
   static_assert(elems_per_thread % vec_size == 0, "The workload per thread must be a multiple of vec_size");
   static constexpr int loop_size = elems_per_thread / vec_size;
   static constexpr int tws = elems_per_thread;
+  static constexpr int block_work_size = elems_per_thread * block_threads;
 
   data_t data;
 
@@ -342,7 +344,7 @@ struct vectorized {
     int thread_idx = threadIdx.x;
     #pragma unroll
     for (int i = 0; i < loop_size; i++) {
-      int index = thread_idx + i * num_threads();
+      int index = thread_idx + i * block_threads;
       auto v = load_vector<vec_size>(from, index);
       #pragma unroll
       for (int j = 0; j < vec_size; j++) {
@@ -351,21 +353,22 @@ struct vectorized {
     }
   }
 
-  template<typename args_t>
-  __device__ inline void load(args_t *args, int idx) {
+  template <typename args_t, typename index_t>
+  __device__ inline void load(args_t* args, index_t idx) {
     constexpr int arity = std::tuple_size_v<args_t>;
-    detail::static_unroll<detail::vectorized_load_helper, arity>::with_args(*this, args, idx, elems_per_thread * num_threads());
+    detail::static_unroll<detail::vectorized_load_helper, arity>::with_args(
+        *this, args, idx, block_work_size);
   }
 
-  template<typename scalar_t>
-  __device__ inline void store(scalar_t *from, int idx) {
+  template <typename scalar_t, typename index_t>
+  __device__ inline void store(scalar_t* from, index_t idx) {
     using vec_t = aligned_vector<scalar_t, vec_size>;
-    scalar_t *to = reinterpret_cast<scalar_t *>(data[0]) + elems_per_thread * num_threads() * idx;
-    vec_t *to_ = reinterpret_cast<vec_t *>(to);
+    auto* to = reinterpret_cast<scalar_t*>(data[0]) + block_work_size * idx;
+    auto* to_ = reinterpret_cast<vec_t*>(to);
     int thread_idx = threadIdx.x;
     #pragma unroll
     for (int i = 0; i < loop_size; i++) {
-      int index = thread_idx + i * num_threads();
+      int index = thread_idx + i * block_threads;
       vec_t v;
       for (int j = 0; j < vec_size; j++) {
         v.val[j] = from[vec_size * i + j];

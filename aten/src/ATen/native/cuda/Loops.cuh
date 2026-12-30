@@ -41,16 +41,13 @@ static OffsetCalculator<num_outputs> make_output_offset_calculator(const TensorI
   return OffsetCalculator<num_outputs>(iter.ndim(), iter.shape().data(), strides.data(), element_sizes);
 }
 
-template <bool reverted_idx = false, typename func_t, typename policy_t>
-__device__ inline void elementwise_kernel_helper(func_t f, policy_t policy) {
+template <typename func_t, typename policy_t, typename index_t>
+__device__ inline void elementwise_kernel_helper_at(
+    func_t f, policy_t policy, index_t idx) {
   using traits = function_traits<func_t>;
   using return_t = typename traits::result_type;
   using args_t = typename traits::ArgsTuple;
   constexpr int elems_per_thread = policy_t::tws;
-
-  int idx = blockIdx.x;
-  if constexpr (reverted_idx)
-    idx = gridDim.x - blockIdx.x - 1;
 
   return_t results[elems_per_thread];
   args_t args[elems_per_thread];
@@ -74,6 +71,15 @@ __device__ inline void elementwise_kernel_helper(func_t f, policy_t policy) {
   policy.store(results, idx);
 }
 
+template <bool reverted_idx = false, typename func_t, typename policy_t>
+__device__ inline void elementwise_kernel_helper(func_t f, policy_t policy) {
+  int idx = blockIdx.x;
+  if constexpr (reverted_idx) {
+    idx = gridDim.x - blockIdx.x - 1;
+  }
+  elementwise_kernel_helper_at(f, policy, idx);
+}
+
 }  // namespace at::native
 
 #include <ATen/native/cuda/CUDALoops.cuh>
@@ -93,6 +99,11 @@ void gpu_kernel_nocast(TensorIteratorBase& iter, const func_t& f, bool check_cas
     return;
   }
 
+#if defined(USE_PPU) && !defined(USE_ROCM)
+  if (try_launch_v900p_vectorized_kernel(iter, f, check_cast)) {
+    return;
+  }
+#endif
   if (!iter.can_use_32bit_indexing()) {
     for (auto& sub_iter : iter.with_32bit_indexing()) {
       gpu_kernel_nocast(sub_iter, f, check_cast);
@@ -124,6 +135,12 @@ void gpu_kernel(TensorIteratorBase& iter, const func_t& f) {
     return;
   }
 
+#if defined(USE_PPU) && !defined(USE_ROCM)
+  // Keep the full contiguous range rather than partitioning it into 32-bit iterators.
+  if (try_launch_v900p_vectorized_kernel(iter, f)) {
+    return;
+  }
+#endif
   if (!iter.can_use_32bit_indexing()) {
     for (auto& sub_iter : iter.with_32bit_indexing()) {
       gpu_kernel(sub_iter, f);
