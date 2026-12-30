@@ -1,6 +1,6 @@
 #pragma once
 
-#if defined(USE_PPU) && !defined(USE_ROCM)
+#if defined(USE_PPU)
 
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/detail/FunctionTraits.h>
