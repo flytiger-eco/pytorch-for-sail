@@ -19,25 +19,61 @@
 #include <tuple>
 #include <utility>
 
-namespace at::native {
-
-template <typename func_t, typename policy_t, typename index_t>
-__device__ inline void elementwise_kernel_helper_at(
-    func_t f, policy_t policy, index_t idx);
-
 // This namespace must stay outside the opt-in PPU registration filter.
-namespace ppu_v900p_vectorized {
+namespace at::native::ppu_dynamic_vectorized {
 
 constexpr int kThreads = 512;
 constexpr int kPacksPerThread = 2;
 constexpr int64_t kMinOperandBytes = int64_t{256} << 20;
 
+template <int vec_size, size_t arg_index, typename args_t>
+__device__ inline void load_tile_arg(args_t* args, const char* data, int64_t offset) {
+  using scalar_t = std::tuple_element_t<arg_index, args_t>;
+  const auto* from = reinterpret_cast<const scalar_t*>(data) + offset;
+  const int thread_idx = threadIdx.x;
+  #pragma unroll
+  for (int pack = 0; pack < kPacksPerThread; ++pack) {
+    auto v = memory::load_vector<vec_size>(from, thread_idx + pack * kThreads);
+    #pragma unroll
+    for (int lane = 0; lane < vec_size; ++lane) {
+      std::get<arg_index>(args[pack * vec_size + lane]) = v.val[lane];
+    }
+  }
+}
+
+template <int vec_size, typename func_t, typename array_t, size_t... Is>
+__device__ inline void apply_tile(
+    func_t f, const array_t& data, int64_t tile, std::index_sequence<Is...>) {
+  using traits = function_traits<func_t>;
+  using return_t = typename traits::result_type;
+  constexpr int elems_per_thread = kPacksPerThread * vec_size;
+  const int64_t offset = tile * (kThreads * elems_per_thread);
+  typename traits::ArgsTuple args[elems_per_thread];
+  return_t results[elems_per_thread];
+
+  (load_tile_arg<vec_size, Is>(args, data[Is + 1], offset), ...);
+  #pragma unroll
+  for (int i = 0; i < elems_per_thread; ++i) {
+    results[i] = std::apply(f, args[i]);
+  }
+
+  using vec_t = memory::aligned_vector<return_t, vec_size>;
+  auto* to = reinterpret_cast<vec_t*>(reinterpret_cast<return_t*>(data[0]) + offset);
+  const int thread_idx = threadIdx.x;
+  #pragma unroll
+  for (int pack = 0; pack < kPacksPerThread; ++pack) {
+    vec_t v;
+    for (int lane = 0; lane < vec_size; ++lane) {
+      v.val[lane] = results[pack * vec_size + lane];
+    }
+    to[thread_idx + pack * kThreads] = v;
+  }
+}
+
 template <int vec_size, typename func_t, typename array_t>
 C10_LAUNCH_BOUNDS_1(kThreads)
 __global__ void vectorized_elementwise_two_pack_kernel(
     unsigned tiles, func_t f, array_t data, unsigned* next_tile) {
-  using policy_t = memory::policies::vectorized<
-      vec_size, array_t, kPacksPerThread * vec_size, kThreads>;
   __shared__ unsigned assigned;
   for (unsigned tile = blockIdx.x;;) {
     if (next_tile != nullptr) {
@@ -50,7 +86,8 @@ __global__ void vectorized_elementwise_two_pack_kernel(
     if (tile >= tiles) {
       return;
     }
-    elementwise_kernel_helper_at(f, policy_t(data), int64_t{tile});
+    apply_tile<vec_size>(
+        f, data, int64_t{tile}, std::make_index_sequence<function_traits<func_t>::arity>{});
     if (next_tile != nullptr) {
       // Do not overwrite assigned before every warp has read it.
       __syncthreads();
@@ -129,7 +166,6 @@ static inline bool try_launch(
   }
 }
 
-} // namespace ppu_v900p_vectorized
-} // namespace at::native
+} // namespace at::native::ppu_dynamic_vectorized
 
 #endif

@@ -4610,9 +4610,9 @@ class TestBinaryUfuncsCUDA(TestCase):
         ),
     )
     @largeTensorTest("20GB")
-    def test_v900p_dynamic_vectorized(self, device, op, dtype, layout):
+    def test_ppu_dynamic_vectorized(self, device, op, dtype, layout):
         if torch.cuda.get_device_name(device) != "ZW-V900P":
-            self.skipTest("V900P-specific vectorized scheduling")
+            self.skipTest("Requires a PPU with dynamic vectorized scheduling")
 
         itemsize = torch.empty((), dtype=dtype).element_size()
         n = (4 << 30) // itemsize

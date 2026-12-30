@@ -8,7 +8,7 @@
 #include <ATen/native/cuda/thread_constants.h>
 #include <ATen/native/cuda/MemoryAccess.cuh>
 #if defined(USE_PPU) && !defined(USE_ROCM)
-#include <ATen/native/cuda/ppu_opt_elementwise_kernels/PPUV900PVectorized.cuh>
+#include <ATen/native/cuda/ppu_opt_elementwise_kernels/PPUDynamicVectorized.cuh>
 #endif
 
 #include <c10/util/C++17.h>
@@ -44,13 +44,16 @@ static OffsetCalculator<num_outputs> make_output_offset_calculator(const TensorI
   return OffsetCalculator<num_outputs>(iter.ndim(), iter.shape().data(), strides.data(), element_sizes);
 }
 
-template <typename func_t, typename policy_t, typename index_t>
-__device__ inline void elementwise_kernel_helper_at(
-    func_t f, policy_t policy, index_t idx) {
+template <bool reverted_idx = false, typename func_t, typename policy_t>
+__device__ inline void elementwise_kernel_helper(func_t f, policy_t policy) {
   using traits = function_traits<func_t>;
   using return_t = typename traits::result_type;
   using args_t = typename traits::ArgsTuple;
   constexpr int elems_per_thread = policy_t::tws;
+
+  int idx = blockIdx.x;
+  if constexpr (reverted_idx)
+    idx = gridDim.x - blockIdx.x - 1;
 
   return_t results[elems_per_thread];
   args_t args[elems_per_thread];
@@ -74,15 +77,6 @@ __device__ inline void elementwise_kernel_helper_at(
   policy.store(results, idx);
 }
 
-template <bool reverted_idx = false, typename func_t, typename policy_t>
-__device__ inline void elementwise_kernel_helper(func_t f, policy_t policy) {
-  int idx = blockIdx.x;
-  if constexpr (reverted_idx) {
-    idx = gridDim.x - blockIdx.x - 1;
-  }
-  elementwise_kernel_helper_at(f, policy, idx);
-}
-
 }  // namespace at::native
 
 #include <ATen/native/cuda/CUDALoops.cuh>
@@ -103,7 +97,7 @@ void gpu_kernel_nocast(TensorIteratorBase& iter, const func_t& f, bool check_cas
   }
 
 #if defined(USE_PPU) && !defined(USE_ROCM)
-  if (ppu_v900p_vectorized::try_launch(iter, f, check_cast)) {
+  if (ppu_dynamic_vectorized::try_launch(iter, f, check_cast)) {
     return;
   }
 #endif
@@ -140,7 +134,7 @@ void gpu_kernel(TensorIteratorBase& iter, const func_t& f) {
 
 #if defined(USE_PPU) && !defined(USE_ROCM)
   // Keep the full contiguous range rather than partitioning it into 32-bit iterators.
-  if (ppu_v900p_vectorized::try_launch(iter, f)) {
+  if (ppu_dynamic_vectorized::try_launch(iter, f)) {
     return;
   }
 #endif
