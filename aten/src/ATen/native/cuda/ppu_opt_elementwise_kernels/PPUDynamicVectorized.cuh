@@ -14,7 +14,6 @@
 
 #include <array>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <tuple>
 #include <utility>
@@ -123,8 +122,10 @@ static inline bool try_launch(
     }
     const auto stream = at::cuda::getCurrentCUDAStream();
     const auto* props = at::cuda::getDeviceProperties(stream.device().index());
-    if (std::strcmp(props->name, "ZW-V900P") != 0 ||
-        (vec_size == 8 && props->major != 9 && props->major != 10) ||
+    const bool supported_arch =
+        (props->major == 8 && props->minor == 9) ||
+        (props->major == 9 && props->minor == 0);
+    if (!supported_arch ||
         (check_cast && needs_dynamic_casting<func_t>::check(iter))) {
       return false;
     }
