@@ -7,6 +7,9 @@
 #include <ATen/native/TensorIteratorDynamicCasting.h>
 #include <ATen/native/cuda/thread_constants.h>
 #include <ATen/native/cuda/MemoryAccess.cuh>
+#if defined(USE_PPU) && !defined(USE_ROCM)
+#include <ATen/native/cuda/ppu_opt_elementwise_kernels/PPUV900PVectorized.cuh>
+#endif
 
 #include <c10/util/C++17.h>
 #include <tuple>
@@ -100,7 +103,7 @@ void gpu_kernel_nocast(TensorIteratorBase& iter, const func_t& f, bool check_cas
   }
 
 #if defined(USE_PPU) && !defined(USE_ROCM)
-  if (try_launch_v900p_vectorized_kernel(iter, f, check_cast)) {
+  if (ppu_v900p_vectorized::try_launch(iter, f, check_cast)) {
     return;
   }
 #endif
@@ -137,7 +140,7 @@ void gpu_kernel(TensorIteratorBase& iter, const func_t& f) {
 
 #if defined(USE_PPU) && !defined(USE_ROCM)
   // Keep the full contiguous range rather than partitioning it into 32-bit iterators.
-  if (try_launch_v900p_vectorized_kernel(iter, f)) {
+  if (ppu_v900p_vectorized::try_launch(iter, f)) {
     return;
   }
 #endif

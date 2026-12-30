@@ -40,14 +40,6 @@
 #include <c10/macros/Macros.h>
 #include <c10/util/TypeCast.h>
 
-#if defined(USE_PPU) && !defined(USE_ROCM)
-#include <c10/cuda/CUDACachingAllocator.h>
-#include <c10/cuda/CUDAGraphsC10Utils.h>
-#include <algorithm>
-#include <cstring>
-#include <limits>
-#endif
-
 // PPU elementwise optimization
 #if defined(USE_PPU) && defined(USE_ELEMENTWISE_OPT)
 #include "ppu_opt_elementwise_kernels/include.cuh"
@@ -280,110 +272,6 @@ __global__ void vectorized_elementwise_kernel(int N, func_t f, array_t data) {
   vectorized_elementwise_kernel_impl<vec_size, tws>(N, f, data);
 }
 #endif // USE_ROCM
-
-#if defined(USE_PPU) && !defined(USE_ROCM)
-constexpr int kV900pVectorizedThreads = 512;
-constexpr int kV900pVectorizedPacksPerThread = 2;
-constexpr int64_t kV900pVectorizedMinOperandBytes = int64_t{256} << 20;
-
-template <int vec_size, typename func_t, typename array_t>
-C10_LAUNCH_BOUNDS_1(kV900pVectorizedThreads)
-__global__ void vectorized_elementwise_two_pack_kernel(
-    unsigned tiles, func_t f, array_t data, unsigned* next_tile) {
-  using policy_t = memory::policies::vectorized<
-      vec_size, array_t, kV900pVectorizedPacksPerThread * vec_size, kV900pVectorizedThreads>;
-  __shared__ unsigned assigned;
-  for (unsigned tile = blockIdx.x;;) {
-    if (next_tile != nullptr) {
-      if (threadIdx.x == 0) {
-        assigned = atomicAdd(next_tile, 1u);
-      }
-      __syncthreads();
-      tile = assigned;
-    }
-    if (tile >= tiles) {
-      return;
-    }
-    elementwise_kernel_helper_at(f, policy_t(data), int64_t{tile});
-    if (next_tile != nullptr) {
-      // Do not overwrite assigned before every warp has read it.
-      __syncthreads();
-    } else {
-      tile += gridDim.x;
-    }
-  }
-}
-
-template <typename traits, size_t... Is>
-constexpr bool vectorized_equal_operand_sizes(std::index_sequence<Is...>) {
-  return ((sizeof(std::tuple_element_t<Is, typename traits::ArgsTuple>) ==
-           sizeof(typename traits::result_type)) && ...);
-}
-
-template <typename func_t>
-static inline bool try_launch_v900p_vectorized_kernel(
-    TensorIteratorBase& iter, const func_t& f, bool check_cast = true) {
-  using traits = function_traits<func_t>;
-  constexpr int out_size = sizeof(typename traits::result_type);
-  // Each operand must supply exactly 16 bytes per vector with the same lane count.
-  if constexpr (traits::arity == 0 ||
-                (out_size != 2 && out_size != 4 && out_size != 8) ||
-                !vectorized_equal_operand_sizes<traits>(std::make_index_sequence<traits::arity>{})) {
-    return false;
-  } else {
-    constexpr int vec_size = 16 / out_size;
-    constexpr int tile_size = kV900pVectorizedThreads * kV900pVectorizedPacksPerThread * vec_size;
-    const auto n = iter.numel();
-    if (n < kV900pVectorizedMinOperandBytes / out_size || n % tile_size != 0 ||
-        !iter.is_contiguous()) {
-      return false;
-    }
-    const auto stream = at::cuda::getCurrentCUDAStream();
-    const auto* props = at::cuda::getDeviceProperties(stream.device().index());
-    if (std::strcmp(props->name, "ZW-V900P") != 0 ||
-        (vec_size == 8 && props->major != 9 && props->major != 10) ||
-        (check_cast && needs_dynamic_casting<func_t>::check(iter))) {
-      return false;
-    }
-
-    std::array<char*, traits::arity + 1> data;
-    for (int i = 0; i <= traits::arity; ++i) {
-      data[i] = static_cast<char*>(iter.data_ptr(i));
-    }
-    if (memory::can_vectorize_up_to<func_t>(data) < vec_size) {
-      return false;
-    }
-    const auto workers = 2 * props->multiProcessorCount;
-    const auto tiles = n / tile_size;
-    if (tiles > std::numeric_limits<unsigned>::max() - workers) {
-      return false;
-    }
-
-    const auto out = reinterpret_cast<uintptr_t>(data[0]);
-    for (int i = 1; i <= traits::arity; ++i) {
-      const auto in = reinterpret_cast<uintptr_t>(data[i]);
-      const auto in_size = iter.element_size(i);
-      if ((out == in && out_size != in_size) ||
-          (out < in && in - out < uint64_t(n) * out_size) ||
-          (in < out && out - in < uint64_t(n) * in_size)) {
-        return false;
-      }
-    }
-    if (c10::cuda::captureStatusMayInitCtx(stream) != c10::cuda::CaptureStatus::None) {
-      return false;
-    }
-
-    auto counter = c10::cuda::CUDACachingAllocator::get()->allocate(sizeof(unsigned));
-    auto* next_tile = static_cast<unsigned*>(counter.get());
-    C10_CUDA_CHECK(cudaMemsetAsync(next_tile, 0, sizeof(unsigned), stream));
-    vectorized_elementwise_two_pack_kernel<vec_size>
-        <<<workers, kV900pVectorizedThreads, 0, stream>>>(
-            static_cast<unsigned>(tiles), f, data, next_tile);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return true;
-  }
-}
-#endif
 
 template <
     typename func_t,
