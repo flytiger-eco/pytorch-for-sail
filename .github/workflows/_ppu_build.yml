@@ -31,11 +31,11 @@ on:
       runner:
         description: runner 标签（需 8vCPU/32GB 级别）
         type: string
-        default: x86-ubuntu2404-8-32
+        default: x86-ubuntu2404-64-256
       max-jobs:
         description: 编译并发上限，还会按「内存 / mem-per-job-gb」再兜一层
         type: string
-        default: "8"
+        default: "64"
       link-jobs:
         description: 链接并发（ninja job pool）
         type: string
