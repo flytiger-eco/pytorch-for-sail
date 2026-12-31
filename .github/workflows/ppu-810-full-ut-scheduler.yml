@@ -2,8 +2,7 @@ name: ppu-810-full-ut-scheduler
 
 on:
   schedule:
-    # 23:00（UTC 15:00）
-    - cron: '0 15 * * *'
+    - cron: '0 19 * * *'
   workflow_dispatch:
 
 permissions:
