@@ -7,6 +7,9 @@
 #include <ATen/native/TensorIteratorDynamicCasting.h>
 #include <ATen/native/cuda/thread_constants.h>
 #include <ATen/native/cuda/MemoryAccess.cuh>
+#if defined(USE_PPU)
+#include <ATen/native/cuda/ppu_opt_elementwise_kernels/PPUDynamicVectorized.cuh>
+#endif
 
 #include <c10/util/C++17.h>
 #include <tuple>
@@ -93,6 +96,11 @@ void gpu_kernel_nocast(TensorIteratorBase& iter, const func_t& f, bool check_cas
     return;
   }
 
+#if defined(USE_PPU)
+  if (ppu_dynamic_vectorized_opt::try_launch(iter, f, check_cast)) {
+    return;
+  }
+#endif
   if (!iter.can_use_32bit_indexing()) {
     for (auto& sub_iter : iter.with_32bit_indexing()) {
       gpu_kernel_nocast(sub_iter, f, check_cast);
@@ -124,6 +132,12 @@ void gpu_kernel(TensorIteratorBase& iter, const func_t& f) {
     return;
   }
 
+#if defined(USE_PPU)
+  // Keep the full contiguous range rather than partitioning it into 32-bit iterators.
+  if (ppu_dynamic_vectorized_opt::try_launch(iter, f)) {
+    return;
+  }
+#endif
   if (!iter.can_use_32bit_indexing()) {
     for (auto& sub_iter : iter.with_32bit_indexing()) {
       gpu_kernel(sub_iter, f);
